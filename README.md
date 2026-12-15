@@ -102,6 +102,13 @@ PYTHONPATH=Scripts:Tests/AnalysisToolsTests .local/analysis-venv/bin/python \
 
 Tag a tested commit with `vMAJOR.MINOR.PATCH` to run the macOS and Ubuntu checks and publish a macOS ZIP, matching source, and a SHA-256 checksum through GitHub Actions. Linux can run from the release's source archive.
 
+For performance comparisons, run the stock boot and physical key benchmark after setup. Timings go to stderr. The JSONL trace contains firmware checkpoints, contact events, instruction counts, and LCD hashes. Compare the traces with `cmp` before comparing speeds.
+
+```sh
+PYTHONPATH=Scripts:Tests/AnalysisToolsTests .local/analysis-venv/bin/python \
+  Tests/AnalysisToolsTests/benchmark_panel_controls.py > .local/panel-trace.jsonl
+```
+
 ## License
 
 Simulator code is licensed under the [GNU General Public License v3.0 only](LICENSE). Vendor firmware and controller reference material retain their original ownership and terms. BTECH and UV-Pro identify the supported hardware. This is an independent project. See the [BTECH UV-Pro manual](https://baofengtech.com/wp-content/uploads/2024/08/BTECHpackaging_UVPRO_Manual_Rev3.pdf) for physical controls.
