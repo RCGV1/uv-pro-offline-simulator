@@ -1,0 +1,8 @@
+/.build/
+/.local/
+/uvpro-prepare
+/mcu_quiet_gate.dylib
+/dist/
+*.app/
+__pycache__/
+.DS_Store

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if (( $# != 1 )); then
+    echo "Usage: $0 /path/to/stock-v147.bin | --download-stock" >&2
+    exit 2
+fi
+image=$1
+if [[ $image != /* && $image != --download-stock ]]; then image="$PWD/$image"; fi
+cd "$(dirname "$0")/.."
+bash Scripts/install-dependencies.sh
+mkdir -p .local
+if [[ ! -d .local/decoded-v147 ]]; then
+    staging=$(mktemp -d ".local/setup.XXXXXX")
+    if [[ $image == --download-stock ]]; then
+        image="$staging/stock-v147.bin"
+        .local/analysis-venv/bin/python Scripts/fetch_stock.py "$image"
+    fi
+    if [[ -x ./uvpro-prepare ]]; then
+        ./uvpro-prepare "$image" "$staging/decoded"
+    else
+        swift run uvpro-prepare "$image" "$staging/decoded"
+    fi
+    mv "$staging/decoded" .local/decoded-v147
+fi
+bash Scripts/bootstrap_analysis_corpus.sh --with-reference-sdk
+if [[ ! -f .local/mcu_quiet_gate.dylib ]]; then
+    if [[ -f mcu_quiet_gate.dylib ]]; then
+        cp mcu_quiet_gate.dylib .local/mcu_quiet_gate.dylib
+    elif command -v xcrun >/dev/null; then
+        xcrun clang -O3 -Wall -Wextra -Werror -dynamiclib Scripts/mcu_quiet_gate.c -o .local/mcu_quiet_gate.dylib
+    fi
+fi
+if [[ ! -d "UV-Pro Offline Simulator.app" ]]; then
+    bash Scripts/build-app.sh debug
+fi
+echo 'Open “UV-Pro Offline Simulator.app” in this folder.'

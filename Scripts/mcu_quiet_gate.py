@@ -1,0 +1,118 @@
+"""Optional native filters for stock MCU instruction accounting and flash checks."""
+import ctypes as c
+
+
+_Hook = c.CFUNCTYPE(None, c.c_void_p, c.c_uint64, c.c_uint32, c.c_void_p)
+_FlashHook = c.CFUNCTYPE(None, c.c_void_p, c.c_int, c.c_uint64, c.c_int, c.c_int64, c.c_void_p)
+
+
+class _State(c.Structure):
+    _fields_ = [("base", c.c_uint32), ("end", c.c_uint32), ("credit", c.c_uint32),
+                ("count", c.c_uint32), ("recent", c.c_uint32 * 256),
+                ("special", c.POINTER(c.c_uint8)), ("slow", _Hook)]
+
+
+class _FlashGuard(c.Structure):
+    _fields_ = [("base", c.c_uint32), ("end", c.c_uint32),
+                ("invalid_flash", _FlashHook), ("flash_write", c.c_int)]
+
+
+class MCUQuietGate:
+    def __init__(self, runner, library, base, special):
+        from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MEM_WRITE, UcError
+        from unicorn.unicorn_py3.unicorn import uclib, uc_hook_h
+        self.runner = runner
+        self.library = c.CDLL(str(library))
+        self.library.uvpro_gate_size.restype = c.c_uint32
+        if self.library.uvpro_gate_size() != c.sizeof(_State):
+            raise ValueError("MCU instruction filter has an incompatible ABI")
+        self.special = (c.c_uint8 * len(runner.image))()
+        self.base = base
+        for pc in special:
+            self.watch(pc)
+        self.callback = _Hook(self._slow)
+        self.state = _State(base=base, end=runner.image_end, special=self.special, slow=self.callback)
+        self.exception = None
+        native_flash = getattr(self.library, "uvpro_gate_flash", None)
+        if native_flash is not None:
+            self.flash_callback = _FlashHook(self._invalid_flash)
+            self.flash_guard = _FlashGuard(base=base, end=runner.image_end,
+                invalid_flash=self.flash_callback, flash_write=UC_MEM_WRITE)
+        code = uc_hook_h()
+        status = uclib.uc_hook_add(runner.mu._uch, c.byref(code), UC_HOOK_CODE,
+            self.library.uvpro_gate_code, c.byref(self.state), c.c_uint64(1), c.c_uint64(0))
+        if status:
+            raise UcError(status)
+        if native_flash is not None:
+            flash = uc_hook_h()
+            status = uclib.uc_hook_add(runner.mu._uch, c.byref(flash), UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                native_flash, c.byref(self.flash_guard), c.c_uint64(base & ~0xfff),
+                c.c_uint64((runner.image_end - 1) | 0xfff))
+            if status:
+                runner.mu.hook_del(code.value)
+                raise UcError(status)
+            runner.mu.hook_del(runner._flash_hook)
+            runner._flash_hook = flash.value
+        runner.mu.hook_del(runner._code_hook)
+        runner._code_hook = code.value
+
+    def watch(self, pc):
+        if self.base <= pc < self.runner.image_end:
+            self.special[pc - self.base] = 1
+
+    def flush(self):
+        state, run = self.state, self.runner
+        count = state.count
+        state.count = state.credit = 0
+        if count:
+            run.count += count
+            run.recent.extend(state.recent[max(0, count - 96):count])
+            run.contexts[run.exceptions.active_exception] += count
+            cycles = count * run.cpi
+            run.board._advance_validated(cycles)
+            run.core._advance_validated(cycles)
+
+    def _slow(self, _uc, address, size, _user):
+        run = self.runner
+        try:
+            self.flush()
+            run.code(run.mu, address, size, None)
+            self._grant()
+        except BaseException as error:
+            # ctypes callbacks must stop and return, then rethrow on the Python
+            # side of emu_start. In particular, never lose termination signals.
+            self.exception = error
+            run.mu.emu_stop()
+
+    def _invalid_flash(self, _uc, access, address, size, value, _user):
+        run = self.runner
+        try:
+            run.flash_access(run.mu, access, address, size, value, None)
+        except BaseException as error:
+            self.exception = error
+            run.mu.emu_stop()
+
+    def _grant(self):
+        run = self.runner
+        if run.stop or run.action or run.core.has_pending:
+            return
+        limit = min(run.limit - run.count, run._host_clock_check_at - run.count)
+        if not run.exceptions.active_exception and run.needs_uart_admission():
+            # Keep the original poll cadence when a byte could enter the UART.
+            limit = min(limit, 255 - run.count % 256)
+        clocks = [run.core.cycles_until_event()]
+        if run.board._active_uart_rx:
+            clocks.append(run.board.cycles_until_event())
+        timer = run.board.timer
+        if timer[0] & 1:
+            clocks.append(((timer[0x2c] & 0xffff) + 1 - timer[0x24])
+                * ((timer[0x28] & 0xffff) + 1) - run.board.timer_cycles)
+        for cycles in clocks:
+            if cycles is not None:
+                limit = min(limit, (cycles - 1) // run.cpi)
+        if run._guest_timing is not None:
+            remaining = run._guest_timing.remaining_cycles(run.core.cycles)
+            # Leave enough credit for the largest Thumb IT group. The checked
+            # hook handles the actual timing boundary and event admission.
+            limit = min(limit, remaining // run.cpi - 5)
+        self.state.credit = max(0, min(limit, 255))

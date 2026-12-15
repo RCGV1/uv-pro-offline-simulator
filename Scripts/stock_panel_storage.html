@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UV-Pro Storage Monitor</title>
+<style>
+:root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+body { max-width: 65rem; margin: 2rem auto; padding: 0 1rem; }
+section { margin: 1.75rem 0; padding-top: .5rem; border-top: 1px solid GrayText; }
+label, button { margin-right: .6rem; }
+button, input, select, textarea { font: inherit; margin-bottom: .45rem; }
+textarea, pre { box-sizing: border-box; width: 100%; font: .9rem ui-monospace, monospace; }
+textarea { min-height: 12rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.controls { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem; }
+</style>
+<h1>UV-Pro Storage Monitor</h1>
+<p id="status" role="status">Waiting for the simulator…</p>
+<section>
+<h2>VM and controller PS records</h2>
+<div class="controls">
+<label>Store <select id="store"><option value="vmPS">VM application</option><option value="csrPS">Controller fixture</option></select></label>
+<label>Search <input id="search" placeholder="Key or setting"></label>
+<button id="edit-ps">Create VM fixture draft</button>
+<button id="export-ps" hidden>Download VM fixture</button>
+</div>
+<textarea id="ps-draft" aria-label="VM fixture JSON" hidden spellcheck="false"></textarea>
+<pre id="records"></pre>
+</section>
+<section>
+<h2>Channel banks</h2>
+<div class="controls">
+<button id="list-banks">Read bank directory</button>
+</div>
+<pre id="banks" role="status"></pre>
+<form class="controls" id="slot-query">
+<label>Bank <input type="number" id="bank" min="1" max="6" value="1" required></label>
+<label>Slot <input type="number" id="slot" min="1" max="30" value="1" required></label>
+<button>Read channel slot</button>
+</form>
+<pre id="channel-slot" role="status"></pre>
+<div class="controls" id="slot-spans"></div>
+</section>
+<section>
+<h2 id="eeprom-image">EEPROM image</h2>
+<div class="controls">
+<label>Offset (hex) <input id="offset" value="0000" maxlength="4" size="5"></label>
+<button id="read">Read 256 bytes</button>
+<button id="edit">Create draft from block</button>
+<button id="export">Download EEPROM image</button>
+<button id="clear">Discard EEPROM draft</button>
+</div>
+<textarea id="block" aria-label="EEPROM block as hexadecimal bytes" readonly spellcheck="false"></textarea>
+<p id="edit-status" role="status">Drafts can be loaded at the next simulator boot.</p>
+</section>
+<section>
+<h2>Recent firmware writes</h2>
+<pre id="writes"></pre>
+<h2>Recent firmware storage activity</h2>
+<pre id="activity"></pre>
+</section>
+<script>
+"use strict";
+const ui = id => document.getElementById(id);
+const hex = (value, size) => value.toString(16).padStart(size, "0").toUpperCase();
+let snapshot, tag, draft, blockOffset = 0, liveBytes, liveImageHash;
+
+function showRecords() {
+  if (!snapshot) return;
+  const store = snapshot[ui("store").value];
+  const query = ui("search").value.trim().toLowerCase();
+  const rows = store.records.filter(r => `${r.key} 0x${hex(r.key, 4)} ${r.label || ""}`.toLowerCase().includes(query));
+  ui("records").textContent = rows.map(r =>
+    `Key ${r.key} (0x${hex(r.key, 4)}) ${r.label || ""} ${r.source || ""}\n  ${r.words.map(word => hex(word, 4)).join(" ")}`
+  ).join("\n") || "No matching records";
+}
+
+async function channelReport(path) {
+  const response = await fetch(`/v1/storage/${path}`);
+  const report = await response.json();
+  if (!response.ok) throw new Error(report.status);
+  return report;
+}
+
+ui("list-banks").onclick = async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const report = await channelReport("channel-banks");
+    ui("banks").textContent = [
+      `Checkpoint ${report.revision}`,
+      ...report.banks.map(bank => `Bank ${bank.bank} · Key ${bank.key} · ${bank.status.replaceAll("-", " ")}` +
+        (bank.status === "available" ? ` · ${bank.slotCapacity} slots across ${bank.blockCount} blocks` : ""))
+    ].join("\n");
+  } catch (error) {
+    ui("banks").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+
+ui("slot-query").onsubmit = async event => {
+  event.preventDefault();
+  const button = event.submitter;
+  button.disabled = true;
+  const spans = ui("slot-spans");
+  spans.replaceChildren();
+  try {
+    const query = new URLSearchParams({bank: ui("bank").valueAsNumber, slot: ui("slot").valueAsNumber});
+    const report = await channelReport(`channel-slot?${query}`);
+    const lines = [
+      `Bank ${report.bank} · Slot ${report.slot} · Key ${report.key} · Checkpoint ${report.revision}`
+    ];
+    if (report.status === "available") {
+      lines.push(`Word offset ${report.wordOffset} · Raw words`, report.words.map(word => hex(word, 4)).join(" "));
+      for (const span of report.segments) {
+        const jump = document.createElement("button");
+        jump.textContent = `Show 0x${hex(span.offset, 4)} · ${span.length} bytes`;
+        jump.onclick = () => {
+          if (!ui("block").readOnly) {
+            ui("edit-status").textContent = "Apply or discard your current block edit before moving to a new offset.";
+          } else {
+            ui("offset").value = hex(span.offset, 4);
+            showBlock();
+            ui("offset").focus();
+          }
+          ui("eeprom-image").scrollIntoView();
+        };
+        spans.append(jump);
+      }
+    } else {
+      lines.push(report.status.replaceAll("-", " "));
+    }
+    ui("channel-slot").textContent = lines.join("\n");
+  } catch (error) {
+    ui("channel-slot").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+
+function showBlock() {
+  const image = draft || liveBytes;
+  if (!image || !/^[0-9a-f]{1,4}$/i.test(ui("offset").value)) return;
+  const address = parseInt(ui("offset").value, 16);
+  if (address >= image.length) return;
+  blockOffset = address;
+  const rows = [];
+  for (let i = address; i < Math.min(address + 256, image.length); i += 16)
+    rows.push(Array.from(image.slice(i, Math.min(i + 16, address + 256)), byte => hex(byte, 2)).join(" "));
+  ui("block").value = rows.join("\n");
+}
+
+function save(name, contents, type) {
+  const blob = new Blob([contents], {type});
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.download = name;
+  anchor.href = url;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function editBlock() {
+  if (!liveBytes) return;
+  const input = ui("block");
+  if (input.readOnly) {
+    input.readOnly = false;
+    input.focus();
+    ui("offset").disabled = true;
+    ui("read").disabled = true;
+    ui("edit").textContent = "Apply block to draft";
+    return;
+  }
+  const digits = input.value.replace(/\s/g, "");
+  const length = Math.min(256, liveBytes.length - blockOffset);
+  if (digits.length !== length * 2 || !/^[0-9a-f]+$/i.test(digits)) {
+    ui("edit-status").textContent = `Enter exactly ${length} hexadecimal bytes.`;
+    return;
+  }
+  draft ||= liveBytes.slice();
+  draft.set(Uint8Array.from(digits.match(/../g), pair => parseInt(pair, 16)), blockOffset);
+  endEdit("Draft updated. Download it to use at the next boot.");
+}
+
+function endEdit(message) {
+  ui("block").readOnly = true;
+  ui("offset").disabled = false;
+  ui("read").disabled = false;
+  ui("edit").textContent = "Create draft from block";
+  ui("edit-status").textContent = message;
+  showBlock();
+}
+
+function showEvents(events) {
+  return events.slice().reverse().map(event => {
+    const location = event.store === "eeprom" ? `0x${hex(event.offset, 4)} · ${event.bytes} bytes`
+      : `key ${event.key} · ${event.words} words`;
+    const words = values => values === null ? "unknown" : values.map(word => hex(word, 4)).join(" ");
+    const contents = event.beforeHex !== undefined ? ` · ${event.beforeHex} → ${event.afterHex}` :
+      event.afterPreview !== undefined ? ` · ${words(event.beforePreview)} → ${words(event.afterPreview)}` : "";
+    return `${event.guestMilliseconds} ms  ${event.store} ${event.operation}  ${location}${contents}`;
+  }).join("\n");
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/v1/storage?eeprom=metadata", {headers: tag ? {"If-None-Match": tag} : {}});
+    if (response.status === 304) return;
+    if (!response.ok) throw new Error("Waiting for a simulator storage checkpoint…");
+    const next = await response.json();
+    const imageHash = next.eeprom?.sha256;
+    if (imageHash !== liveImageHash) {
+      if (imageHash) {
+        const image = await fetch("/v1/storage/eeprom-image");
+        if (!image.ok || image.headers.get("ETag") !== `"${imageHash}"`)
+          throw new Error("Waiting for a matching EEPROM checkpoint…");
+        liveBytes = new Uint8Array(await image.arrayBuffer());
+      } else {
+        liveBytes = null;
+      }
+      liveImageHash = imageHash;
+    }
+    snapshot = next;
+    tag = response.headers.get("ETag");
+    ui("status").textContent = `Checkpoint ${snapshot.revision} · Session storage · No physical radio`;
+    showRecords();
+    if (ui("block").readOnly) showBlock();
+    ui("activity").textContent = showEvents(snapshot.recentAccesses) || "No observed accesses yet";
+    ui("writes").textContent = showEvents(snapshot.recentWrites) || "No observed writes yet";
+  } catch (error) {
+    ui("status").textContent = error.message;
+  } finally {
+    setTimeout(refresh, 1000);
+  }
+}
+
+ui("store").onchange = ui("search").oninput = showRecords;
+ui("read").onclick = showBlock;
+ui("edit").onclick = editBlock;
+ui("clear").onclick = () => { draft = null; endEdit("EEPROM draft discarded."); };
+ui("export").onclick = () => { if (draft || liveBytes) save("simulator-eeprom.bin", draft || liveBytes, "application/octet-stream"); };
+ui("edit-ps").onclick = () => {
+  if (!snapshot) return;
+  const editor = ui("ps-draft");
+  if (editor.hidden) {
+    editor.value = JSON.stringify({
+      kind: "UVPRO_OFFLINE_PERSISTENT_INPUT", schema: 1, complete: snapshot.vmPS.fixtureComplete,
+      records: Object.fromEntries(snapshot.vmPS.records.map(r => [r.key, r.words])),
+      provenance: {kind: "synthetic-fixture", label: "Simulator storage monitor draft"}
+    }, null, 2);
+    editor.hidden = ui("export-ps").hidden = false;
+  }
+  editor.focus();
+};
+ui("export-ps").onclick = () => {
+  const editor = ui("ps-draft");
+  try {
+    const contents = JSON.parse(editor.value);
+    editor.setCustomValidity("");
+    save("simulator-vm-ps.json", JSON.stringify(contents, null, 2), "application/json");
+  } catch {
+    editor.setCustomValidity("Enter valid JSON before downloading.");
+    editor.reportValidity();
+  }
+};
+refresh();
+</script>

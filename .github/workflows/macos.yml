@@ -1,0 +1,49 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: |
+          command -v uv || brew install uv
+          bash Scripts/install-dependencies.sh
+          bash Scripts/test.sh
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and check the distributable archive
+        env:
+          VERSION_TAG: ${{ github.ref_name }}
+        run: |
+          bash Scripts/package-release.sh "$VERSION_TAG"
+          unzip -t dist/*.zip | tail -1
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$VERSION_TAG" dist/*.zip dist/*.zip.sha256 \
+            --verify-tag --generate-notes --title "UV-Pro Offline Simulator $VERSION_TAG"
