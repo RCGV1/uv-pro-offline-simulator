@@ -45,6 +45,20 @@ def state(cpu):
     return {key: snapshot[key] for key in keys}, dict(cpu.reg), dict(cpu.flags)
 
 
+class NativeInstructionSnapshotTests(unittest.TestCase):
+    def test_snapshot_retains_last_successful_instruction_after_fault(self):
+        cpu = model((0,))  # NOP followed by unmapped code
+        self.assertIsNone(cpu.snapshot()["lastInstruction"])
+        with patch("native_xap_execution.asdict", side_effect=AssertionError):
+            cpu.step()
+        report = cpu.snapshot()["lastInstruction"]
+        self.assertEqual((report["start"], report["mnemonic"], report["words"]), (ENTRY, "nop", (0,)))
+        report["mnemonic"] = "changed"
+        with self.assertRaisesRegex(ValueError, "outside code"):
+            cpu.step()
+        self.assertEqual(cpu.snapshot()["lastInstruction"]["mnemonic"], "nop")
+
+
 class NativeBlockCopyValidationTests(unittest.TestCase):
     def test_source_hash_rejects_unpinned_input_without_local_archive(self):
         for raw in (b"", b"not a GCC archive", bytes(61238), b"\x1f\x8b\x08\x00",

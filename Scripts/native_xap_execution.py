@@ -492,7 +492,8 @@ class NativeXAPModel(VMModel):
             raise
         finally:
             self._executing = False
-        self._last_instruction = asdict(item)
+        # The decoded instruction is frozen. Serialize only when a report is requested.
+        self._last_instruction = item
         self._stop = {"kind": "stepped"}
         return item
 
@@ -535,7 +536,8 @@ class NativeXAPModel(VMModel):
             "constants": self._constant_report,
             "constantAliases": [asdict(alias) for alias in self._aliases],
             "constantMappingVerified": False, "stop": self._stop, "fault": self._fault,
-            "lastInstruction": self._last_instruction, "canResume": self._fault is None and self.steps < self.max_steps,
+            "lastInstruction": None if self._last_instruction is None else asdict(self._last_instruction),
+            "canResume": self._fault is None and self.steps < self.max_steps,
             "compilerFrameContract": CompilerFrameVM.FRAME_CONTRACT if self._compiler_frame_contract else None,
             "framesLowered": getattr(self, "frames_lowered", 0),
             "nativeOpcodeABIVerified": False, "fullCompatibilityVerified": False,
