@@ -109,39 +109,66 @@ class VMModel:
 
     def _execute_decoded(self, instruction):
         mnemonic = instruction.mnemonic
-        if mnemonic in ("enter", "enterl", "leave", "leavel"):
-            raise UnsupportedInstruction("VM frame save/restore layout is deliberately not modeled")
         next_pc = instruction.next_address
-        if mnemonic == "ld" and instruction.register == "FLAGS":
-            value = self.operand(instruction)
-            self.flag_control = value & 0xf0
-            self.flags.update({name: bool(value & (1 << bit))
-                for bit, name in enumerate(("Z", "N", "S", "C"))})
-            if getattr(self, "banked_registers", None) is not None:
-                self.banked_registers.switch(self, bool(value & 0x10))
-        elif mnemonic == "st" and instruction.register == "FLAGS":
-            self.write(self.address(instruction), self.flags_word())
-        elif mnemonic == "ld" and instruction.register in ("UX", "UY"):
-            if getattr(self, "banked_registers", None) is None:
-                raise UnsupportedInstruction("user register load requires banked XAP context")
-            self.banked_registers.load_user(self, instruction.register, self.operand(instruction))
-        elif mnemonic == "st" and instruction.register in ("UX", "UY"):
-            if getattr(self, "banked_registers", None) is None:
-                raise UnsupportedInstruction("user register store requires banked XAP context")
-            self.write(self.address(instruction), self.banked_registers.store_user(self, instruction.register))
-        elif mnemonic == "ld" and instruction.register == "XH" and getattr(self, "banked_registers", None) is not None:
-            self.banked_registers.load_xh(self, self.operand(instruction))
-        elif mnemonic == "st" and instruction.register == "XH" and getattr(self, "banked_registers", None) is not None:
-            self.write(self.address(instruction), self.banked_registers.store_xh(self))
-        elif mnemonic == "ld" and instruction.register in self.reg:
-            value = self.operand(instruction)
-            self.reg[instruction.register] = value & (255 if instruction.register == "XH" else 65535)
-            if (instruction.words[-1] >> 4) & 15:
-                self.nz(value)
-        elif mnemonic == "st" and instruction.register in self.reg:
-            self.write(self.address(instruction), self.reg[instruction.register])
-            if (instruction.words[-1] >> 4) & 15:
-                self.nz(self.reg[instruction.register])
+        # Dispatch on the opcode before inspecting register-specific variants.
+        if mnemonic == "ld":
+            if instruction.register == "FLAGS":
+                value = self.operand(instruction)
+                self.flag_control = value & 0xf0
+                self.flags.update({name: bool(value & (1 << bit))
+                    for bit, name in enumerate(("Z", "N", "S", "C"))})
+                if getattr(self, "banked_registers", None) is not None:
+                    self.banked_registers.switch(self, bool(value & 0x10))
+            elif instruction.register in ("UX", "UY"):
+                if getattr(self, "banked_registers", None) is None:
+                    raise UnsupportedInstruction("user register load requires banked XAP context")
+                self.banked_registers.load_user(self, instruction.register, self.operand(instruction))
+            elif instruction.register == "XH" and getattr(self, "banked_registers", None) is not None:
+                self.banked_registers.load_xh(self, self.operand(instruction))
+            elif instruction.register in self.reg:
+                value = self.operand(instruction)
+                self.reg[instruction.register] = value & (255 if instruction.register == "XH" else 65535)
+                if (instruction.words[-1] >> 4) & 15:
+                    self.nz(value)
+            else:
+                raise UnsupportedInstruction(f"unsupported {mnemonic} at word {self.pc:#x}")
+        elif mnemonic == "st":
+            if instruction.register == "FLAGS":
+                self.write(self.address(instruction), self.flags_word())
+            elif instruction.register in ("UX", "UY"):
+                if getattr(self, "banked_registers", None) is None:
+                    raise UnsupportedInstruction("user register store requires banked XAP context")
+                self.write(self.address(instruction), self.banked_registers.store_user(self, instruction.register))
+            elif instruction.register == "XH" and getattr(self, "banked_registers", None) is not None:
+                self.write(self.address(instruction), self.banked_registers.store_xh(self))
+            elif instruction.register in self.reg:
+                self.write(self.address(instruction), self.reg[instruction.register])
+                if (instruction.words[-1] >> 4) & 15:
+                    self.nz(self.reg[instruction.register])
+            else:
+                raise UnsupportedInstruction(f"unsupported {mnemonic} at word {self.pc:#x}")
+        elif mnemonic in ("bsr", "bra"):
+            next_pc = self.branch_address(instruction)
+            if mnemonic == "bsr":
+                link = instruction.next_address
+                self.reg["X"], self.reg["XH"] = link & 65535, (link >> 16) & 255
+        elif mnemonic == "tst":
+            self.nz(self.operand(instruction))
+        elif mnemonic in _BRANCH_FLAG:
+            flag, invert = _BRANCH_FLAG[mnemonic]
+            if bool(self.flags[flag]) != invert:
+                next_pc = self.branch_address(instruction)
+        elif mnemonic in ("bcz", "bgt", "ble"):
+            flags = self.flags
+            either = flags["Z"] or flags["C" if mnemonic == "bcz" else "S"]
+            if bool(either) != (mnemonic == "bgt"):
+                next_pc = self.branch_address(instruction)
+        elif mnemonic == "brxl":
+            next_pc = (instruction.opcode_address + 1 + signed(self.reg["X"], 16)) & 0xffffff
+        elif mnemonic == "rts":
+            next_pc = (self.reg["XH"] << 16) | self.reg["X"]
+        elif mnemonic in ("enter", "enterl", "leave", "leavel"):
+            raise UnsupportedInstruction("VM frame save/restore layout is deliberately not modeled")
         elif mnemonic in ("add", "addc", "sub", "subc", "cmp") and instruction.register in self.reg:
             left, right = self.reg[instruction.register], self.operand(instruction)
             carry = int(self.flags["C"]) if mnemonic in ("addc", "subc") else 0
@@ -175,26 +202,6 @@ class VMModel:
             self.reg["AH"], self.reg["AL"] = value >> 16, value & 65535
         elif mnemonic in ("sdiv", "udiv"):
             self.divide(mnemonic, self.operand(instruction))
-        elif mnemonic in ("bsr", "bra"):
-            next_pc = self.branch_address(instruction)
-            if mnemonic == "bsr":
-                link = instruction.next_address
-                self.reg["X"], self.reg["XH"] = link & 65535, (link >> 16) & 255
-        elif mnemonic == "tst":
-            self.nz(self.operand(instruction))
-        elif mnemonic in _BRANCH_FLAG:
-            flag, invert = _BRANCH_FLAG[mnemonic]
-            if bool(self.flags[flag]) != invert:
-                next_pc = self.branch_address(instruction)
-        elif mnemonic in ("bcz", "bgt", "ble"):
-            flags = self.flags
-            either = flags["Z"] or flags["C" if mnemonic == "bcz" else "S"]
-            if bool(either) != (mnemonic == "bgt"):
-                next_pc = self.branch_address(instruction)
-        elif mnemonic == "brxl":
-            next_pc = (instruction.opcode_address + 1 + signed(self.reg["X"], 16)) & 0xffffff
-        elif mnemonic == "rts":
-            next_pc = (self.reg["XH"] << 16) | self.reg["X"]
         elif mnemonic == "rti" and getattr(self, "banked_registers", None) is not None:
             target = self.banked_registers.rti_target(self)
             value = self.read((self.reg["Y"] + instruction.operand) & 0xffff)
