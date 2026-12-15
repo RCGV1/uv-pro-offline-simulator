@@ -30,6 +30,8 @@ The release targets Apple silicon Macs running macOS 14 or later. From source, i
 
 The handset follows the physical three-row keypad, including the `*`, `0`, and `#` column. The top knob controls simulated power. P1/P2, long-press behavior, volume, and live audio playback are outside the current fidelity. RF and the virtual BLE peer are confined to the emulator. Hardware firmware installation and physical Bluetooth pairing are outside this application's scope.
 
+Cold boot takes tens of seconds on a Mac. Menu input can also take several seconds while the controller and display MCU execute through a completed firmware frame.
+
 ## Connect an MCP client
 
 1. Launch the simulator and wait for the stock LCD.
