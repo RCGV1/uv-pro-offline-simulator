@@ -224,3 +224,28 @@ class LocalPanelViewTests(unittest.TestCase):
             finally:
                 if not read.done():
                     self.pipe.write(b"quit\n")
+
+
+class BrowserPanelViewTests(unittest.TestCase):
+    def test_browser_runs_without_stdin_and_accepts_only_its_own_origin(self):
+        with local_panel_view(0, lambda event: None, None, browser=True) as (publish, source, port):
+            base = f"http://127.0.0.1:{port}"
+            with urlopen(base + "/", timeout=2) as page:
+                self.assertIn(b'aria-label="Numeric keypad"', page.read())
+            with urlopen(base + "/panel.js", timeout=2) as script:
+                self.assertIn("text/javascript", script.headers["Content-Type"])
+            publish({"type": "panel", "png": "demo", "state": {
+                "phase": "home", "guestMilliseconds": 0, "keys": [], "rawKeys": ["menu"],
+            }})
+            payload = json.dumps({"key": "raw-menu", "revision": 1}).encode()
+
+            def press(origin):
+                return urlopen(Request(base + "/v1/key", data=payload,
+                    headers={"Content-Type": "application/json", "Origin": origin}), timeout=2)
+
+            with self.assertRaises(HTTPError) as cross_origin:
+                press(f"http://localhost:{port}")
+            self.assertEqual(cross_origin.exception.code, 403)
+            with press(base) as reply:
+                self.assertEqual(reply.status, 202)
+            self.assertEqual(source.readline(64), b"raw-menu\n")

@@ -255,7 +255,8 @@ class _LivePanel:
             mcu_options = {"baseline": baseline, "manifest_json": manifest, "experimental_code": True}
         self.mcu = RadioMCURunner(image, live_uart=True, instruction_limit=MCU_INSTRUCTION_LIMIT,
                                  seconds=180, **mcu_options)
-        fast_gate = ROOT / ".local/mcu_quiet_gate.dylib"
+        fast_gate = ROOT / ".local" / (
+            "uvpro_native.so" if sys.platform == "linux" else "mcu_quiet_gate.dylib")
         if mcu_candidate is None and fast_gate.is_file() and os.environ.get("UVPRO_MCU_QUIET_GATE", "1") != "0":
             self.mcu.enable_quiet_gate(fast_gate)
         while not self.mcu.gui_initialized:

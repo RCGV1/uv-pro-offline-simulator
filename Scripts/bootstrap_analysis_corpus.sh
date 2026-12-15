@@ -7,7 +7,12 @@ reference=.local/native-rom-followup
 
 verify() {
     local file=$1 expected=$2 actual
-    actual=$(shasum -a 256 "$file" | awk '{print $1}')
+    if command -v sha256sum >/dev/null; then
+        actual=$(sha256sum "$file")
+    else
+        actual=$(shasum -a 256 "$file")
+    fi
+    actual=${actual%% *}
     if [[ "$actual" != "$expected" ]]; then
         printf 'SHA-256 mismatch: %s\n' "$file" >&2
         exit 1

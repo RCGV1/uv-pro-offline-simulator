@@ -9,13 +9,20 @@ if [[ $image != /* && $image != --download-stock ]]; then image="$PWD/$image"; f
 cd "$(dirname "$0")/.."
 bash Scripts/install-dependencies.sh
 mkdir -p .local
+platform=$(uname -s)
+if [[ $platform == Linux && ! -f .local/uvpro_native.so ]]; then
+    bash Scripts/build-linux-core.sh
+fi
 if [[ ! -d .local/decoded-v147 ]]; then
     staging=$(mktemp -d ".local/setup.XXXXXX")
+    trap 'rm -rf "$staging"' EXIT
     if [[ $image == --download-stock ]]; then
         image="$staging/stock-v147.bin"
         .local/analysis-venv/bin/python Scripts/fetch_stock.py "$image"
     fi
-    if [[ -x ./uvpro-prepare ]]; then
+    if [[ $platform == Linux ]]; then
+        .local/analysis-venv/bin/python Scripts/prepare_stock_linux.py "$image" "$staging/decoded"
+    elif [[ -x ./uvpro-prepare ]]; then
         ./uvpro-prepare "$image" "$staging/decoded"
     else
         swift run uvpro-prepare "$image" "$staging/decoded"
@@ -23,6 +30,10 @@ if [[ ! -d .local/decoded-v147 ]]; then
     mv "$staging/decoded" .local/decoded-v147
 fi
 bash Scripts/bootstrap_analysis_corpus.sh --with-reference-sdk
+if [[ $platform == Linux ]]; then
+    echo 'Run bash Scripts/run-browser.sh and open the URL it prints.'
+    exit 0
+fi
 if [[ ! -f .local/mcu_quiet_gate.dylib ]]; then
     if [[ -f mcu_quiet_gate.dylib ]]; then
         cp mcu_quiet_gate.dylib .local/mcu_quiet_gate.dylib

@@ -23,9 +23,13 @@ jobs:
           bash Scripts/install-dependencies.sh
           bash Scripts/test.sh
 
+  linux:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/linux.yml
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: [test, linux]
     runs-on: macos-15
     timeout-minutes: 20
     permissions:

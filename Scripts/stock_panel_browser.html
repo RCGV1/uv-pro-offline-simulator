@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>UV-Pro Offline Simulator</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px/1.45 system-ui, sans-serif;
+      background: #11151a;
+      color: #edf3f5;
+      --muted: #a8b6c3;
+      --line: #3a4653;
+      --accent: #a7e7ce;
+    }
+    body { margin: 0; }
+    main { max-width: 52rem; margin: auto; padding: clamp(1rem, 4vw, 3rem); }
+    header { margin-block-end: 1.5rem; }
+    h1 { margin: 0 0 .2rem; font-size: clamp(1.6rem, 5vw, 2.35rem); line-height: 1.1; }
+    h2 { margin: 0; font-size: 1.04rem; }
+    p { margin: 0; }
+    .muted { color: var(--muted); }
+    .workspace { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 1rem; }
+    .handset, .card { border: 1px solid var(--line); border-radius: .85rem; padding: 1rem; }
+    .handset { background: #262f38; box-shadow: 0 .8rem 2rem #0004; display: grid; gap: .85rem; }
+    .display {
+      position: relative; display: grid; place-content: center; text-align: center;
+      box-sizing: border-box; width: 100%; aspect-ratio: 5 / 4; padding: .75rem;
+      background: #080b0d; border: 1px solid #55626c; border-radius: .5rem; overflow: hidden;
+    }
+    .display img { position: absolute; width: 100%; height: 100%; image-rendering: pixelated; }
+    .keys { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .35rem; }
+    .nav-keys { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    button {
+      min-height: 2.7rem; border: 1px solid #596674; border-radius: .37rem;
+      background: #343f49; color: inherit; font: inherit; cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: #465564; }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    button:disabled { opacity: .55; cursor: default; }
+    button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .keys button { padding: 0; font: 600 1rem ui-monospace, monospace; }
+    .ok { background: #275447; }
+    .back { background: #69393e; }
+    .side { display: grid; align-content: start; gap: .85rem; }
+    .card { background: #1a2129; display: grid; gap: .65rem; }
+    .actions { display: grid; gap: .35rem; }
+    a { color: var(--accent); }
+    code { overflow-wrap: anywhere; }
+    summary { cursor: pointer; }
+    #gatt-services { margin-block-end: 0; padding-inline-start: 1.3rem; overflow-wrap: anywhere; }
+    #status { min-height: 1.45em; }
+    #feedback { color: #efbb91; }
+    #feedback:empty { display: none; }
+    @media (max-width: 39rem) { .workspace { grid-template-columns: minmax(0, 1fr); } }
+  </style>
+  <script src="/panel.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>UV-Pro Offline Simulator</h1>
+      <p class="muted">Stock firmware v147</p>
+    </header>
+    <div class="workspace">
+      <section class="handset" aria-label="Simulated handset">
+        <div class="display">
+          <p id="display-placeholder" class="muted">Waiting for the firmware display</p>
+          <img id="lcd" width="160" height="128" alt="Firmware LCD" hidden>
+        </div>
+        <div class="keys nav-keys" role="group" aria-label="Navigation keys">
+          <button class="ok" data-command="raw-menu select menu" aria-label="Menu or OK" disabled>OK</button>
+          <button data-command="raw-up up" aria-label="Up" disabled>▲</button>
+          <button class="back" data-command="raw-back back return" aria-label="Return" disabled>↶</button>
+          <button data-command="raw-left previous" aria-label="Left" disabled>◀</button>
+          <button data-command="raw-down down" aria-label="Down" disabled>▼</button>
+          <button data-command="raw-right next" aria-label="Right" disabled>▶</button>
+        </div>
+        <div class="keys" role="group" aria-label="Numeric keypad">
+          <button data-command="raw-digit1" disabled>1</button>
+          <button data-command="raw-digit2" disabled>2</button>
+          <button data-command="raw-digit3" disabled>3</button>
+          <button data-command="raw-star" disabled>*</button>
+          <button data-command="raw-digit4" disabled>4</button>
+          <button data-command="raw-digit5" disabled>5</button>
+          <button data-command="raw-digit6" disabled>6</button>
+          <button data-command="raw-digit0" disabled>0</button>
+          <button data-command="raw-digit7" disabled>7</button>
+          <button data-command="raw-digit8" disabled>8</button>
+          <button data-command="raw-digit9" disabled>9</button>
+          <button data-command="raw-hash" disabled>#</button>
+        </div>
+        <button data-command="raw-ptt" disabled>PTT</button>
+      </section>
+      <div class="side">
+        <section class="card" aria-label="Session status">
+          <h2>Session</h2>
+          <p id="status" role="status">Connecting to simulator…</p>
+          <p id="feedback" role="alert"></p>
+          <p id="rf" class="muted" hidden></p>
+          <p id="ble" class="muted" hidden>Virtual BLE peer connected</p>
+        </section>
+        <section class="card" aria-label="Simulator actions">
+          <h2>Simulator actions</h2>
+          <div class="actions">
+            <button data-command="advance" disabled>Advance clock</button>
+            <button data-command="inspect-gatt" disabled>Inspect GATT</button>
+            <button data-command="connect-peer" disabled>Connect virtual BLE peer</button>
+            <button id="virtual-ptt" disabled>Start virtual TX</button>
+            <button id="test-carrier" disabled>Send test carrier</button>
+          </div>
+          <details id="gatt" hidden>
+            <summary>Firmware GATT services</summary>
+            <ul id="gatt-services"></ul>
+          </details>
+        </section>
+        <section class="card" aria-label="Automation">
+          <h2>Automation</h2>
+          <a href="/storage">Open storage monitor</a>
+          <p class="muted">MCP bridge on port <code id="port"></code></p>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
