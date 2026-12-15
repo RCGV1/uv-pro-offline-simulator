@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-swift test
+if [[ $(uname -s) == Darwin ]]; then
+    swift test
+fi
 export PYTHONPATH=Scripts:Tests/AnalysisToolsTests
 .local/analysis-venv/bin/python -m unittest \
     test_stock_panel_channels test_stock_panel_local_view test_stock_panel_lookahead \

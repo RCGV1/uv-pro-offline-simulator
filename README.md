@@ -1,8 +1,8 @@
 # UV-Pro Offline Simulator
 
-[**Sponsor on GitHub ♥**](https://github.com/sponsors/RCGV1) · [Download for macOS](https://github.com/RCGV1/uv-pro-offline-simulator/releases/latest) · [MCP setup](#connect-an-mcp-client) · [GPL-3.0](LICENSE)
+[**Sponsor on GitHub ♥**](https://github.com/sponsors/RCGV1) · [Download for macOS](https://github.com/RCGV1/uv-pro-offline-simulator/releases/latest) · [Linux setup](#linux-browser-setup) · [MCP setup](#connect-an-mcp-client) · [GPL-3.0](LICENSE)
 
-A macOS companion for running stock BTECH UV-Pro v147 firmware on an emulated handset. The display comes from the stock VM and display MCU. Use the enlarged LCD and hardware-inspired keypad, or drive the same session from an MCP client.
+An offline simulator for running stock BTECH UV-Pro v147 firmware on an emulated handset. The display comes from the stock VM and display MCU. Use the enlarged LCD and hardware-inspired keypad, or drive the same session from an MCP client.
 
 ![UV-Pro Offline Simulator showing the stock v147 home screen, handset controls and automation sidebar](docs/images/handset-home.png)
 
@@ -13,7 +13,7 @@ A macOS companion for running stock BTECH UV-Pro v147 firmware on an emulated ha
 
 </details>
 
-## Quick start
+## macOS quick start
 
 1. Download and extract the macOS ZIP from [GitHub Releases](https://github.com/RCGV1/uv-pro-offline-simulator/releases/latest). Keep the app and its companion files in the same folder.
 2. Install [uv](https://docs.astral.sh/uv/getting-started/installation/). In the extracted folder, run:
@@ -30,13 +30,31 @@ The release targets Apple silicon Macs running macOS 14 or later. From source, i
 
 The handset follows the physical three-row keypad, including the `*`, `0`, and `#` column. The top knob controls simulated power. P1/P2, long-press behavior, volume, and live audio playback are outside the current fidelity. RF and the virtual BLE peer are confined to the emulator. Hardware firmware installation and physical Bluetooth pairing are outside this application's scope.
 
+## Linux browser setup
+
+From a source checkout, install [uv](https://docs.astral.sh/uv/getting-started/installation/),
+Bash, curl, and a C compiler with its standard development headers (for example
+`build-essential` on Ubuntu). Setup uses uv to manage Python 3.12 and uses
+the same hash-pinned v147 and controller reference inputs as the macOS app.
+
+```sh
+bash Scripts/setup.sh --download-stock
+bash Scripts/run-browser.sh
+```
+
+Pass the path to the pinned stock image to `Scripts/setup.sh` if you already have it.
+Keep the launcher running and open the URL printed in the terminal. The handset,
+read-only storage monitor, and MCP client all share that session over loopback.
+Use Ctrl+C to power off the simulated handset. Run the launcher again to cold boot.
+Set `UVPRO_FIELDHT_PORT=8871` before launching to use a fixed port.
+
 ## Connect an MCP client
 
 1. Launch the simulator and wait for the stock LCD.
-2. Select **Copy MCP config** in the Automation panel. Add the copied `mcpServers.uvpro` entry to your MCP client's JSON configuration and reload it. The simulator uses `127.0.0.1:8770` when available and picks a free local port if it is taken. Copy the configuration again if the port changes after a restart.
+2. In the macOS app, select **Copy MCP config** in the Automation panel. In the Linux browser, use the port shown under **Automation** with the Python command below. The simulator uses `127.0.0.1:8770` when available and picks a free local port if it is taken. Update your client configuration if the port changes after a restart.
 3. Call `radio_status`, then `read_radio_display` to see the firmware frame. Use `press_radio_button` with `button: "ok"` and the current `screenId` as `expected_screen`. If a command is pending, call `radio_command_result` with its command ID.
 
-For Codex, register the same command and port shown in the app:
+For Codex, register the same command and the port shown in the app or browser.
 
 ```sh
 codex mcp add uvpro -- "/absolute/path/to/simulator/.local/analysis-venv/bin/python" \
@@ -51,7 +69,7 @@ codex mcp add uvpro -- "/absolute/path/to/simulator/.local/analysis-venv/bin/pyt
 | Inspect simulated EEPROM and writes | `read_eeprom`, `storage_activity` |
 | Prepare offline storage fixtures | `prepare_vm_ps_fixture`, `prepare_channel_slot_patch` |
 
-**Open storage monitor** opens a local read-only view with storage snapshots, byte ranges, channel banks and activity. The MCP process runs over stdio and connects to the simulator over loopback. Local processes with access to the loopback endpoint can operate that session. To start with a fixed port or with the HTTP bridge disabled, launch the executable directly:
+**Open storage monitor** opens a local read-only view with storage snapshots, byte ranges, channel banks and activity. The MCP process runs over stdio and connects to the simulator over loopback. Local processes with access to the loopback endpoint can operate that session. On macOS, launch the executable directly to choose a fixed port or disable the HTTP bridge.
 
 ```sh
 UVPRO_FIELDHT_PORT=8871 "./UV-Pro Offline Simulator.app/Contents/MacOS/uvpro-workbench"
@@ -65,11 +83,19 @@ bash Scripts/install-dependencies.sh
 bash Scripts/test.sh
 ```
 
-The test suite checks Swift worker lifecycle and frame decoding, the local HTTP bridge, and real MCP stdio round trips against a test panel. For a stock-firmware smoke test, run setup, open the simulator to the home screen, and run the following with its current port:
+The test suite checks the local HTTP bridge and real MCP stdio round trips against a test panel. On macOS it also checks Swift worker lifecycle and frame decoding. For a stock-firmware smoke test, run setup, open the simulator to the home screen, and run the following with its current port.
 
 ```sh
 PYTHONPATH=Scripts:Tests/AnalysisToolsTests .local/analysis-venv/bin/python \
   Tests/AnalysisToolsTests/test_mcp_stdio.py --live-port 8770
+```
+
+To launch and check a fresh browser session after setup, run the Linux CI smoke
+test locally.
+
+```sh
+PYTHONPATH=Scripts:Tests/AnalysisToolsTests .local/analysis-venv/bin/python \
+  Tests/AnalysisToolsTests/smoke_stock_browser.py
 ```
 
 Tag a tested commit with `vMAJOR.MINOR.PATCH` to build and publish a ZIP, matching source, and a SHA-256 checksum through GitHub Actions.

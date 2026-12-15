@@ -1,0 +1,30 @@
+name: Linux
+
+on:
+  push:
+    branches: [main, codex/linux-port]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: |
+          pipx install uv==0.13.13
+          bash Scripts/install-dependencies.sh
+      - name: Test worker, local bridge, and MCP
+        run: bash Scripts/test.sh
+      - name: Prepare and boot pinned stock v147
+        run: |
+          bash Scripts/setup.sh --download-stock
+          PYTHONPATH=Scripts:Tests/AnalysisToolsTests .local/analysis-venv/bin/python \
+            Tests/AnalysisToolsTests/smoke_stock_browser.py

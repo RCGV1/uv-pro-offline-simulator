@@ -17,9 +17,10 @@ class _PanelInput:
     """Wait for app or loopback input without executing firmware on the HTTP thread."""
 
     def __init__(self, source, wake, take_key):
-        self.source = source.fileno()
+        self.source = source.fileno() if source is not None else None
         self.wake = wake
         self.take_key = take_key
+        self.inputs = [wake] if self.source is None else [self.source, wake]
         self.partial = b""
 
     def readline(self, limit):
@@ -29,7 +30,7 @@ class _PanelInput:
                 count = end + 1 if end >= 0 else limit
                 line, self.partial = self.partial[:count], self.partial[count:]
                 return line
-            ready, _, _ = select([self.source, self.wake], [], [])
+            ready, _, _ = select(self.inputs, [], [])
             if self.source in ready:
                 incoming = os.read(self.source, limit - len(self.partial))
                 if not incoming:
@@ -46,7 +47,7 @@ class _PanelInput:
 
 
 @contextmanager
-def local_panel_view(port, emit, source):
+def local_panel_view(port, emit, source, *, browser=False):
     if port is None:
         yield emit, source, None
         return
@@ -56,7 +57,12 @@ def local_panel_view(port, emit, source):
     instance = os.urandom(8).hex()
     state = {"status": "Starting simulator", "keys": [], "busy": True, "revision": 0, "instance": instance}
     storage = None
-    monitor = Path(__file__).with_name("stock_panel_storage.html").read_bytes()
+    scripts = Path(__file__).parent
+    monitor = (scripts / "stock_panel_storage.html").read_bytes()
+    browser_assets = {
+        "/": ((scripts / "stock_panel_browser.html").read_bytes(), "text/html; charset=utf-8"),
+        "/panel.js": ((scripts / "stock_panel_browser.js").read_bytes(), "text/javascript; charset=utf-8"),
+    } if browser else {}
     pending = in_flight = None
     command_results = {}
     wake_queued = False
@@ -77,7 +83,7 @@ def local_panel_view(port, emit, source):
                 f"{host}:{self.server.server_port}" for host in ("127.0.0.1", "localhost")
             }
 
-        def send_body(self, status, body, content_type, etag=None):
+        def send_body(self, status, body, content_type, etag=None, *, policy=None):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
@@ -85,6 +91,8 @@ def local_panel_view(port, emit, source):
                 self.send_header("Content-Length", str(len(body)))
             if etag is not None:
                 self.send_header("ETag", etag)
+            if policy is not None:
+                self.send_header("Content-Security-Policy", policy)
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -186,12 +194,18 @@ def local_panel_view(port, emit, source):
                     "hex": raw.hex(), "imageSHA256": image["sha256"]})
             elif self.path == "/storage":
                 self.send_body(200, monitor, "text/html; charset=utf-8")
+            elif self.path in browser_assets:
+                body, content_type = browser_assets[self.path]
+                self.send_body(200, body, content_type,
+                    policy="default-src 'self'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'")
             else:
                 self.send_error(404)
 
         def do_POST(self):
             nonlocal pending, wake_queued
-            if (not self.is_local() or self.path != "/v1/key" or self.headers.get("Origin") is not None
+            origins = self.headers.get_all("Origin", [])
+            allowed_origin = not origins or (browser and origins == [f"http://{self.headers.get('Host')}"])
+            if (not self.is_local() or self.path != "/v1/key" or not allowed_origin
                     or self.headers.get("Content-Type") != "application/json"
                     or self.headers.get("Transfer-Encoding") is not None):
                 self.send_error(403)

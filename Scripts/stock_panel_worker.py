@@ -1,5 +1,6 @@
 """A local pipe to one retained VM/MCU pair, with an optional local viewer."""
 
+import argparse
 import base64
 from contextlib import ExitStack, closing
 from errno import EADDRINUSE
@@ -136,12 +137,19 @@ def _drive(input_stream, emit, session, *, inspect_on_boot=False):
         publish()
 
 
-def main():
+def main(*, browser=False):
     def terminate(_signum, _frame):
         raise SystemExit(0)
 
     def emit(event):
-        print(json.dumps(event, separators=(",", ":")), flush=True)
+        if not browser:
+            print(json.dumps(event, separators=(",", ":")), flush=True)
+        elif event["type"] == "bridge":
+            print(f"Open http://127.0.0.1:{event['port']}/ in a browser. Press Ctrl+C to stop.",
+                  flush=True)
+        elif event["type"] != "panel":
+            print(event["message"], file=sys.stderr if event["type"] == "error" else sys.stdout,
+                  flush=True)
 
     def new_session():
         from emulate_radio_mcu import read_regular
@@ -159,9 +167,12 @@ def main():
                                  adc_fixture=_adc_fixture_from_environment(os.environ))
 
     previous = signal.signal(signal.SIGTERM, terminate)
+    previous_interrupt = signal.signal(signal.SIGINT, terminate) if browser else None
     try:
         from stock_panel_local_view import local_panel_view
         port = os.environ.get("UVPRO_FIELDHT_PORT")
+        if browser and not port:
+            port = "auto"
         with ExitStack() as stack:
             factory = new_session
             if (os.environ.get("UVPRO_PANEL_LOOKAHEAD") == "1"
@@ -175,14 +186,15 @@ def main():
                 panel = stack.enter_context(closing(LookaheadPanel(new_session)))
                 factory = lambda: panel
             requested = 8770 if port == "auto" else int(port) if port else None
+            source = None if browser else sys.stdin.buffer
             try:
                 publish, source, bound_port = stack.enter_context(
-                    local_panel_view(requested, emit, sys.stdin.buffer))
+                    local_panel_view(requested, emit, source, browser=browser))
             except OSError as error:
                 if port != "auto" or error.errno != EADDRINUSE:
                     raise
                 publish, source, bound_port = stack.enter_context(
-                    local_panel_view(0, emit, sys.stdin.buffer))
+                    local_panel_view(0, emit, source, browser=browser))
             if bound_port is not None:
                 emit({"type": "bridge", "port": bound_port})
             try:
@@ -200,8 +212,12 @@ def main():
         return 1
     finally:
         signal.signal(signal.SIGTERM, previous)
+        if browser:
+            signal.signal(signal.SIGINT, previous_interrupt)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--browser", action="store_true", help="Serve the handset without a native app.")
+    sys.exit(main(browser=parser.parse_args().browser))
