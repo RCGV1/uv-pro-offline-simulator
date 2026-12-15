@@ -5,6 +5,9 @@ const placeholder = document.querySelector("#display-placeholder");
 const status = document.querySelector("#status");
 const feedback = document.querySelector("#feedback");
 const rfStatus = document.querySelector("#rf");
+const bleStatus = document.querySelector("#ble");
+const gatt = document.querySelector("#gatt");
+const gattServices = document.querySelector("#gatt-services");
 const virtualPtt = document.querySelector("#virtual-ptt");
 const testCarrier = document.querySelector("#test-carrier");
 const buttons = [...document.querySelectorAll("button")];
@@ -13,6 +16,7 @@ document.querySelector("#port").textContent = location.port;
 let panel;
 let pending;
 let submitting = false;
+let renderedServices = "";
 
 function commandFor(button) {
   const rf = panel?.virtualRF;
@@ -30,7 +34,20 @@ function render() {
   if (screen && lcd.getAttribute("src") !== screen) lcd.src = screen;
   lcd.hidden = !screen;
   placeholder.hidden = Boolean(screen);
-  status.textContent = panel?.status ?? "Connection lost. Reconnecting…";
+  const message = panel?.status ?? "Connection lost. Reconnecting…";
+  if (status.textContent !== message) status.textContent = message;
+  bleStatus.hidden = panel?.virtualLEPeerConnected !== true;
+  const services = panel?.services ?? [];
+  const serviceKey = services.map(service => `${service.startHandle}:${service.uuid}`).join(",");
+  if (renderedServices !== serviceKey) {
+    renderedServices = serviceKey;
+    gattServices.replaceChildren(...services.map(service => {
+      const entry = document.createElement("li");
+      entry.textContent = `${service.uuid} · Handles ${service.startHandle}–${service.endHandle}`;
+      return entry;
+    }));
+  }
+  gatt.hidden = services.length === 0;
   const rf = panel?.virtualRF;
   rfStatus.hidden = !rf?.channelHz;
   if (rf?.channelHz) {

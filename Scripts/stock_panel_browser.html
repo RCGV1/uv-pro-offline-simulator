@@ -48,6 +48,8 @@
     .actions { display: grid; gap: .35rem; }
     a { color: var(--accent); }
     code { overflow-wrap: anywhere; }
+    summary { cursor: pointer; }
+    #gatt-services { margin-block-end: 0; padding-inline-start: 1.3rem; overflow-wrap: anywhere; }
     #status { min-height: 1.45em; }
     #feedback { color: #efbb91; }
     #feedback:empty { display: none; }
@@ -97,6 +99,7 @@
           <p id="status" role="status">Connecting to simulator…</p>
           <p id="feedback" role="alert"></p>
           <p id="rf" class="muted" hidden></p>
+          <p id="ble" class="muted" hidden>Virtual BLE peer connected</p>
         </section>
         <section class="card" aria-label="Simulator actions">
           <h2>Simulator actions</h2>
@@ -107,6 +110,10 @@
             <button id="virtual-ptt" disabled>Start virtual TX</button>
             <button id="test-carrier" disabled>Send test carrier</button>
           </div>
+          <details id="gatt" hidden>
+            <summary>Firmware GATT services</summary>
+            <ul id="gatt-services"></ul>
+          </details>
         </section>
         <section class="card" aria-label="Automation">
           <h2>Automation</h2>
