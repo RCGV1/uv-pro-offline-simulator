@@ -163,22 +163,7 @@ class RadioMCUDevices:
         base, offset = address & ~0x3ff, address & 0x3ff
         registers = self.gpio.get(base)
         if registers is not None and size == 4 and offset in (0, 4, 12, 16, 20, 24):
-            old = registers[12]
-            if offset in (0, 4, 24):
-                registers[offset] = value
-            elif offset == 12:
-                registers[12] = value & 0xFFFF
-            elif offset == 16:
-                registers[12] = ((old & ~(value >> 16)) | (value & 0xFFFF)) & 0xFFFF
-            else:
-                registers[12] = old & ~(value & 0xFFFF)
-            self.gpio_writes += 1
-            # Stock GPIOB.1 WR rising edge captures GPIOA data; GPIOB.2 selects data.
-            if (base == 0x40010C00 and not old & 2 and registers[12] & 2 and self.panel is not None
-                    and self._gpio_outputs(registers[0], 0x110)
-                    and self._gpio_outputs(self.gpio[0x40010800][0], 0x11111111)):
-                self.panel.write(bool(registers[12] & 4), self.gpio[0x40010800][12] & 0xFF)
-                self.panel_bytes += 1
+            self._write_gpio(base, offset, registers, value)
             return
         if size == 4 and address == 0x40020004:
             for index in range(7):
@@ -283,6 +268,31 @@ class RadioMCUDevices:
                 self.i2c[offset] = value
             return
         raise BoardModelError(f"unmodeled board write {size} at 0x{address:08x}")
+
+    def write_lcd_output(self, address, size, value):
+        """Replay a validated 32-bit GPIO output from the native LCD batch."""
+        if len(self.events) < 256:
+            self._event("write", address, value, size)
+        base = address & ~0x3ff
+        self._write_gpio(base, address & 0x3ff, self.gpio[base], value)
+
+    def _write_gpio(self, base, offset, registers, value):
+        old = registers[12]
+        if offset in (0, 4, 24):
+            registers[offset] = value
+        elif offset == 12:
+            registers[12] = value & 0xFFFF
+        elif offset == 16:
+            registers[12] = ((old & ~(value >> 16)) | (value & 0xFFFF)) & 0xFFFF
+        else:
+            registers[12] = old & ~(value & 0xFFFF)
+        self.gpio_writes += 1
+        # Stock GPIOB.1 WR rising edge captures GPIOA data; GPIOB.2 selects data.
+        if (base == 0x40010C00 and not old & 2 and registers[12] & 2 and self.panel is not None
+                and self._gpio_outputs(registers[0], 0x110)
+                and self._gpio_outputs(self.gpio[0x40010800][0], 0x11111111)):
+            self.panel.write(bool(registers[12] & 4), self.gpio[0x40010800][12] & 0xFF)
+            self.panel_bytes += 1
 
     @staticmethod
     def _gpio_outputs(config, pins):

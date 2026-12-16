@@ -201,7 +201,9 @@ class RadioMCURunner:
                                             begin=flash_start, end=flash_end - 1)
         for begin, end in ((0x40000000, 0x40024000), (0x42420000, 0x42421000), (0xE000E000, 0xE000F000)):
             self.mu.mem_map(begin, end - begin, UC_PROT_READ | UC_PROT_WRITE)
-            self.mu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, self.mmio, begin=begin, end=end - 1)
+            hook = self.mu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, self.mmio, begin=begin, end=end - 1)
+            if begin == 0x40000000:
+                self._peripheral_hook = hook
 
     def fail(self, reason, **details):
         if self._quiet_gate is not None:
@@ -283,9 +285,7 @@ class RadioMCURunner:
             elif self.gui_return == address and not self.gui_initialized:
                 self.gui_initialized = True
                 self.hits["GUI_Initialize_Returned"] += 1
-                panel = self.panel.snapshot()
-                if (self.stop_at_ready and panel["validPixels"] == 20480
-                        and panel["displayOn"] is True and panel["sleepOut"] is True):
+                if self.stop_at_ready and self.panel.ready:
                     self.fail("stock-GUI-initializer-returned-from-reset")
                     return
             elif address == 0x08015E00 and self.gui_initialized:
@@ -369,9 +369,7 @@ class RadioMCURunner:
             self.last_thread = current
         if self.gui_wait_requested and self.gui_tcb and current != self.gui_tcb:
             state = self.mu.mem_read(self.gui_tcb + 1, 1)[0]
-            panel = self.panel.snapshot()
-            if (state == 0x33 and panel["validPixels"] == 20480 and panel["displayOn"] is True
-                    and panel["sleepOut"] is True):
+            if state == 0x33 and self.panel.ready:
                 self.hits["GUI_Blocked_For_Drawing_Peer"] = 1
                 if self.stop_at_ready:
                     self.fail("stock-GUI-initialized-and-blocked-for-drawing-peer")
@@ -534,6 +532,14 @@ class RadioMCURunner:
         return self.run()
 
     def run(self, *, include_diagnostics=True):
+        if self._quiet_gate is not None:
+            # Stock MCU hooks never remap memory within one slice. Refresh on
+            # every resume, and keep reading live vectors, stack and registers.
+            with self.exceptions.fixed_memory_map():
+                return self._run_slice(include_diagnostics)
+        return self._run_slice(include_diagnostics)
+
+    def _run_slice(self, include_diagnostics):
         from unicorn import UcError
         if not hasattr(self, "deadline"):
             self.deadline = time.monotonic() + self.seconds

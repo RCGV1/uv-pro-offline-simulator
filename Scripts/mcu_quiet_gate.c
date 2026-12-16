@@ -18,6 +18,13 @@ struct flash_guard {
     int flash_write;
 };
 
+struct gpio_batch {
+    uint32_t count;
+    uint32_t writes[512];
+    int write_access;
+    flash_hook slow;
+};
+
 uint32_t uvpro_gate_size(void) { return sizeof(struct gate); }
 
 void uvpro_gate_code(void *uc, uint64_t address, uint32_t size, void *user)
@@ -38,4 +45,23 @@ void uvpro_gate_flash(void *uc, int access, uint64_t address, int size, int64_t 
     if (access == g->flash_write || address < g->base || address > g->end
         || (uint64_t)size > g->end - address)
         g->invalid_flash(uc, access, address, size, value, user);
+}
+
+uint32_t uvpro_gate_gpio_size(void) { return sizeof(struct gpio_batch); }
+
+void uvpro_gate_mmio(void *uc, int access, uint64_t address, int size, int64_t value, void *user)
+{
+    struct gpio_batch *batch = user;
+    if (access == batch->write_access && size == 4 && batch->count < 256) {
+        /* The same event-free GPIO output writes recognized by the Python hook. */
+        switch (address) {
+            case 0x4001080c: case 0x40010810: case 0x40010814:
+            case 0x40010c0c: case 0x40010c10: case 0x40010c14:
+                batch->writes[2 * batch->count] = (uint32_t)address;
+                batch->writes[2 * batch->count + 1] = (uint32_t)value;
+                ++batch->count;
+                return;
+        }
+    }
+    batch->slow(uc, access, address, size, value, user);
 }

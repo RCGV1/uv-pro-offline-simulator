@@ -22,6 +22,8 @@ jobs:
         run: |
           pipx install uv==0.13.13
           bash Scripts/install-dependencies.sh
+      - name: Build Rust XAP engine
+        run: bash Scripts/build-xap.sh
       - name: Test worker, local bridge, and MCP
         run: bash Scripts/test.sh
       - name: Prepare and boot pinned stock v147
@@ -29,3 +31,12 @@ jobs:
           bash Scripts/setup.sh --download-stock
           PYTHONPATH=Scripts:Tests/AnalysisToolsTests .local/analysis-venv/bin/python \
             Tests/AnalysisToolsTests/smoke_stock_browser.py
+      - name: Compare stock firmware execution with Python and Rust
+        run: |
+          export PYTHONPATH=Scripts:Tests/AnalysisToolsTests
+          for engine in python rust; do
+            UVPRO_XAP="$engine" .local/analysis-venv/bin/python \
+              Tests/AnalysisToolsTests/benchmark_panel_controls.py --cycles 1 --vm-state --verify-stock \
+              > ".local/panel-$engine.jsonl"
+          done
+          cmp .local/panel-python.jsonl .local/panel-rust.jsonl

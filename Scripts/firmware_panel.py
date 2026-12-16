@@ -85,6 +85,12 @@ class FirmwarePanel:
         self._clear_registers()
 
     @property
+    def ready(self):
+        """The whole display has been written and the panel is awake and on."""
+        return (self._valid_pixels == self._width * self._height
+                and self._display_on is True and self._sleep_out is True)
+
+    @property
     def pixel_writes(self):
         """Lifetime accepted complete pixels, including repeated/black writes."""
         return self._pixel_writes

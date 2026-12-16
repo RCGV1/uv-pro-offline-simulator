@@ -215,6 +215,11 @@ class _LivePanel:
             from stock_panel_storage import StorageMonitor
             self.storage = StorageMonitor(self.vm)
         self.vm.freeze_program_for_execution()
+        engine = os.environ.get("UVPRO_XAP", "python")
+        if engine == "rust":
+            self.session.enable_rust_xap()
+        elif engine != "python":
+            raise ValueError("UVPRO_XAP must be python or rust")
         self.session.MAX_ATTEMPTS = (NATIVE_UART_GUEST_ATTEMPT_LIMIT
             if reference_native_uart else GUEST_ATTEMPT_LIMIT)
         self.vm.MAX_HLE_CALLS = HLE_CALL_LIMIT

@@ -109,6 +109,48 @@ PYTHONPATH=Scripts:Tests/AnalysisToolsTests .local/analysis-venv/bin/python \
   Tests/AnalysisToolsTests/benchmark_panel_controls.py > .local/panel-trace.jsonl
 ```
 
+### Optional Rust XAP engine
+
+Python remains the default. For a local macOS or Linux build, use a Rust compiler
+with edition 2021 support (Rust 1.65 or later). The library uses only the Rust
+standard library. Rebuild it after editing `Scripts/xap_core.rs`.
+
+```sh
+bash Scripts/build-xap.sh
+bash Scripts/test.sh
+UVPRO_XAP=rust bash Scripts/run-browser.sh
+```
+
+The Rust engine executes batches of instructions from the frozen guest program
+and shares word memory and initialization markers with Python. Python handles
+the assisted services, device windows, heap ownership checks and any instruction
+the Rust engine declines. Both engines use the same stock firmware and MCU.
+An explicit Rust request fails if the library is missing. Omit `UVPRO_XAP` or set
+it to `python` to use the reference engine.
+
+To compare two keypad cycles, use `--verify-stock` to check the running XAP
+program and constant data against the pinned VM image, hash the display MCU's
+live flash, and compare each returned PNG to the live LCD. The trace includes
+UART hashes in both directions, pixel writes, exception and cycle counts, and
+the number of assisted service returns. `--vm-state` adds registers, stack,
+recent instructions and memory hashes. Wall time and Rust instruction counts
+go to stderr so they do not affect the comparison.
+
+```sh
+for engine in python rust; do
+    UVPRO_XAP="$engine" PYTHONPATH=Scripts:Tests/AnalysisToolsTests \
+        .local/analysis-venv/bin/python Tests/AnalysisToolsTests/benchmark_panel_controls.py \
+        --vm-state --verify-stock > ".local/panel-$engine.jsonl" || exit 1
+done
+cmp .local/panel-python.jsonl .local/panel-rust.jsonl
+```
+
+For a slower reference run, set `UVPRO_MCU_QUIET_GATE=0` on the Python
+command to disable native MCU bookkeeping and GPIO batching. The display
+MCU still runs in Unicorn. The simulator uses a captured VM entry state,
+assisted SDK calls, simulated peripherals and an abstract guest clock.
+These checks establish agreement at the sampled points, not hardware timing.
+
 ## License
 
 Simulator code is licensed under the [GNU General Public License v3.0 only](LICENSE). Vendor firmware and controller reference material retain their original ownership and terms. BTECH and UV-Pro identify the supported hardware. This is an independent project. See the [BTECH UV-Pro manual](https://baofengtech.com/wp-content/uploads/2024/08/BTECHpackaging_UVPRO_Manual_Rev3.pdf) for physical controls.

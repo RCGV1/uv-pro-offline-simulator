@@ -792,22 +792,15 @@ class AssistedMemoryVM(CompilerFrameVM):
         self.synchronize_native_clock()
         return result
 
-    def _service(self):
-        selector = self.reg["X"]
-        row = self.wrapper_branches.get(self.previous_instruction)
-        self.pending_trap = {"selector": selector, "sdkAPIName": self.api_names.get(selector),
-            "AL": self.reg["AL"], "AH": self.reg["AH"], "Y": self.reg["Y"]}
-        if (row is None or row["selector"] != selector or not self.frame_stack
-                or self.frame_stack[-1][1] != 3 or self.frame_entry_words[-1] != row["entryWord"]):
-            raise UnsupportedInstruction("HLE entry is not a canonical executed assisted wrapper")
-        extra = {**self.QUEUE_APIS, 28: "BootGetMode", 60: "NativePauseForDebug"}
+    def _validate_extension(self, selector, upgrade_sink, icon_map):
+        # The enabled extensions depend on live controller and device state.
+        extra = {28: "BootGetMode", 60: "NativePauseForDebug"}
         if self.reference_board is not None:
             extra.update(self.reference_board.APIS)
             extra[122] = "MessageBlueStackTask"
             extra[118] = "VmSendDmPrim"
         if self.volatile_ps_writes:
             extra[26] = "PsFreeCount"
-        upgrade_sink = self.upgrade_flash is not None and self.upgrade_flash.owns_sink(self.reg["AL"])
         if upgrade_sink:
             extra.update({64: "SinkClaim", 65: "SinkMap", 66: "SinkFlush", 84: "SinkClose"})
         if self.upgrade_flash is not None:
@@ -893,17 +886,34 @@ class AssistedMemoryVM(CompilerFrameVM):
             extra[245] = "MessageHostBccmdTask"
         if self._vref_constant_input is not None:
             extra[45] = "VmReadVrefConstant"
-        resources = self._native_ui_resources
-        icon_map = (selector == 70 and resources is not None
-                    and resources.matches_source(self.reg["AL"]))
         if icon_map:
             extra[70] = "SourceMap"
         if selector == 87 and self._native_voice_route is not None:
             extra[87] = "SourceSynchronise"
-        if selector not in self.IMPLEMENTED and selector not in extra:
+        if selector not in extra:
             raise UnsupportedInstruction(f"unimplemented assisted service {selector}: {self.api_names.get(selector)}")
-        if selector in extra and self.api_names.get(selector) != extra[selector]:
+        if self.api_names.get(selector) != extra[selector]:
             raise UnsupportedInstruction("assisted extension is not bound to the original SDK name")
+
+    def _service(self):
+        selector = self.reg["X"]
+        row = self.wrapper_branches.get(self.previous_instruction)
+        self.pending_trap = {"selector": selector, "sdkAPIName": self.api_names.get(selector),
+            "AL": self.reg["AL"], "AH": self.reg["AH"], "Y": self.reg["Y"]}
+        if (row is None or row["selector"] != selector or not self.frame_stack
+                or self.frame_stack[-1][1] != 3 or self.frame_entry_words[-1] != row["entryWord"]):
+            raise UnsupportedInstruction("HLE entry is not a canonical executed assisted wrapper")
+        upgrade_sink = self.upgrade_flash is not None and self.upgrade_flash.owns_sink(self.reg["AL"])
+        resources = self._native_ui_resources
+        icon_map = (selector == 70 and resources is not None
+                    and resources.matches_source(self.reg["AL"]))
+        # Base services are bound in __init__. Queue selectors have fixed
+        # bindings, so neither needs the dynamic extension table on each call.
+        if selector in self.QUEUE_APIS:
+            if self.api_names.get(selector) != self.QUEUE_APIS[selector]:
+                raise UnsupportedInstruction("assisted extension is not bound to the original SDK name")
+        elif selector not in self.IMPLEMENTED:
+            self._validate_extension(selector, upgrade_sink, icon_map)
         if len(self.hle_calls) >= self.MAX_HLE_CALLS:
             raise UnsupportedInstruction("HLE service budget")
         call = dict(self.pending_trap)
@@ -1869,6 +1879,12 @@ class HLESession:
         self._terminal_stop = None
         self._stop = {"reason": "not-started", "word": model.pc}
         self.execution_tail = deque(maxlen=64)
+        self._xap = None
+
+    def enable_rust_xap(self):
+        from xap_core import RustXAP
+        if self._xap is None:
+            self._xap = RustXAP(self)
 
     def enable_guest_clock_diagnostic(self, instructions_per_millisecond):
         if self._terminal_stop is not None or self._stop["reason"] != "instruction-budget":
@@ -1914,7 +1930,9 @@ class HLESession:
             return self._stop.copy()
         model = self.model
         checkpoint = None
-        for _ in range(min(max_steps, self.MAX_ATTEMPTS - self.attempts)):
+        end = min(self.attempts + max_steps, self.MAX_ATTEMPTS)
+        engine = self._xap
+        while self.attempts < end:
             if (stop_before_service is not None and model.pc == 0x289
                     and model.reg["X"] == stop_before_service):
                 checkpoint = {"reason": "service-checkpoint", "word": model.pc,
@@ -1923,12 +1941,26 @@ class HLESession:
             if not 0 <= model.pc < len(model.words):
                 self._terminal_stop = {"reason": "outside-supplied-code", "word": model.pc}
                 break
-            self.attempts += 1
-            self.execution_tail.append({"word": model.pc, "guestStep": model.steps,
-                "kind": "assisted-HLE-boundary" if model.pc == 0x289 else "guest-instruction",
-                "registers": model.reg.copy()})
+            # A batch ends at a dispatch checkpoint or immediately before an
+            # instruction requiring the reference model. Never retry a service.
+            reached_dispatch = False
+            if engine is not None and model.pc != 0x289:
+                ran = engine.run(model, end - self.attempts)
+                self.attempts += ran
+                reached_dispatch = ran > 0 and model.pc == 0x3d8f4
+                if not reached_dispatch and (self.attempts == end or model.pc == 0x289
+                                             or model.pc >= len(model.words)):
+                    continue
             try:
-                model.step()
+                if not reached_dispatch:
+                    self.attempts += 1
+                    if engine is None:
+                        self.execution_tail.append({"word": model.pc, "guestStep": model.steps,
+                            "kind": "assisted-HLE-boundary" if model.pc == 0x289 else "guest-instruction",
+                            "registers": model.reg.copy()})
+                    else:
+                        engine.tail.record(model.pc, model.reg, model.steps)
+                    model.step()
                 if dispatch_complete is not None and model.pc == 0x3d8f4 and dispatch_complete():
                     checkpoint = {"reason": "message-dispatch-checkpoint", "word": model.pc}
                     break

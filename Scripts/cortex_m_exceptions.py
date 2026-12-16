@@ -13,6 +13,7 @@ Floating-point frames, non-base Thread returns, and tail chaining are not
 modeled. Stack addresses are bounded by [ram_start, ram_end).
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import struct
 from typing import Callable
@@ -85,6 +86,7 @@ class CortexMExceptions:
         if type(max_depth) is not int or max_depth < 1:
             raise ExceptionModelError("max_depth must be a positive integer")
         self.mu = mu
+        self._regions = None
         self.vector_base = vector_base
         self.valid_code = valid_code
         self.ram_start = ram_start
@@ -128,12 +130,23 @@ class CortexMExceptions:
             raise ExceptionModelError(f"{label} must be a 32-bit address")
         return value
 
+    @contextmanager
+    def fixed_memory_map(self):
+        """Reuse only mapping metadata while the caller keeps mappings fixed."""
+        previous = self._regions
+        self._regions = sorted(self.mu.mem_regions())
+        try:
+            yield
+        finally:
+            self._regions = previous
+
     def _mapped(self, address, size, permissions, label):
         end = address + size
         if size <= 0 or address < 0 or end > 0x100000000:
             raise ExceptionModelError(f"invalid {label} range")
         cursor = address
-        for start, last, access in sorted(self.mu.mem_regions()):
+        regions = self._regions if self._regions is not None else sorted(self.mu.mem_regions())
+        for start, last, access in regions:
             if last < cursor:
                 continue
             if start > cursor or access & permissions != permissions:

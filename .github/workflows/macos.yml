@@ -21,6 +21,7 @@ jobs:
       - run: |
           command -v uv || brew install uv
           bash Scripts/install-dependencies.sh
+          bash Scripts/build-xap.sh
           bash Scripts/test.sh
 
   linux:

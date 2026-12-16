@@ -10,7 +10,8 @@ cd "$(dirname "$0")/.."
 bash Scripts/install-dependencies.sh
 mkdir -p .local
 platform=$(uname -s)
-if [[ $platform == Linux && ! -f .local/uvpro_native.so ]]; then
+if [[ $platform == Linux && ( ! -f .local/uvpro_native.so ||
+      Scripts/mcu_quiet_gate.c -nt .local/uvpro_native.so ) ]]; then
     bash Scripts/build-linux-core.sh
 fi
 if [[ ! -d .local/decoded-v147 ]]; then
@@ -34,11 +35,17 @@ if [[ $platform == Linux ]]; then
     echo 'Run bash Scripts/run-browser.sh and open the URL it prints.'
     exit 0
 fi
-if [[ ! -f .local/mcu_quiet_gate.dylib ]]; then
-    if [[ -f mcu_quiet_gate.dylib ]]; then
-        cp mcu_quiet_gate.dylib .local/mcu_quiet_gate.dylib
+gate_source=Scripts/mcu_quiet_gate.c
+gate_cache=.local/mcu_quiet_gate.dylib
+if [[ ! -f $gate_cache || $gate_source -nt $gate_cache ]]; then
+    if [[ -f mcu_quiet_gate.dylib && ! $gate_source -nt mcu_quiet_gate.dylib ]]; then
+        gate_temporary=$(mktemp .local/mcu-gate.XXXXXX)
+        cp mcu_quiet_gate.dylib "$gate_temporary"
+        mv -f "$gate_temporary" "$gate_cache"
     elif command -v xcrun >/dev/null; then
-        xcrun clang -O3 -Wall -Wextra -Werror -dynamiclib Scripts/mcu_quiet_gate.c -o .local/mcu_quiet_gate.dylib
+        gate_temporary=$(mktemp .local/mcu-gate.XXXXXX)
+        xcrun clang -O3 -Wall -Wextra -Werror -dynamiclib "$gate_source" -o "$gate_temporary"
+        mv -f "$gate_temporary" "$gate_cache"
     fi
 fi
 if [[ ! -d "UV-Pro Offline Simulator.app" ]]; then

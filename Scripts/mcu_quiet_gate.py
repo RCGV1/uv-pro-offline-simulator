@@ -1,9 +1,10 @@
-"""Optional native filters for stock MCU instruction accounting and flash checks."""
+"""Optional native hooks for stock MCU instruction accounting and device access."""
 import ctypes as c
+from struct import Struct
 
 
 _Hook = c.CFUNCTYPE(None, c.c_void_p, c.c_uint64, c.c_uint32, c.c_void_p)
-_FlashHook = c.CFUNCTYPE(None, c.c_void_p, c.c_int, c.c_uint64, c.c_int, c.c_int64, c.c_void_p)
+_MemoryHook = c.CFUNCTYPE(None, c.c_void_p, c.c_int, c.c_uint64, c.c_int, c.c_int64, c.c_void_p)
 
 
 class _State(c.Structure):
@@ -14,7 +15,43 @@ class _State(c.Structure):
 
 class _FlashGuard(c.Structure):
     _fields_ = [("base", c.c_uint32), ("end", c.c_uint32),
-                ("invalid_flash", _FlashHook), ("flash_write", c.c_int)]
+                ("invalid_flash", _MemoryHook), ("flash_write", c.c_int)]
+
+
+class _GPIOState(c.Structure):
+    _fields_ = [("count", c.c_uint32), ("writes", c.c_uint32 * 512),
+                ("write_access", c.c_int), ("slow", _MemoryHook)]
+
+
+class LCDGPIOBatch:
+    """Queue LCD GPIO writes until a non-LCD access or firmware observation."""
+
+    _write = Struct("=II")
+
+    def __init__(self, library, write_access, write, fallback, on_error):
+        library.uvpro_gate_gpio_size.restype = c.c_uint32
+        if library.uvpro_gate_gpio_size() != c.sizeof(_GPIOState):
+            raise ValueError("MCU GPIO filter has an incompatible ABI")
+        self.write = write
+
+        @_MemoryHook
+        def slow(_uc, access, address, size, value, _):
+            try:
+                self.flush()
+                fallback(access, address, size, value)
+            except BaseException as error:
+                on_error(error)
+
+        self.state = _GPIOState(write_access=write_access, slow=slow)
+        self._words = memoryview(self.state.writes).cast("B")
+
+    def flush(self):
+        count = self.state.count
+        if count:
+            self.state.count = 0
+            write = self.write
+            for address, value in self._write.iter_unpack(self._words[:count * self._write.size]):
+                write(address, 4, value)
 
 
 class MCUQuietGate:
@@ -33,9 +70,10 @@ class MCUQuietGate:
         self.callback = _Hook(self._slow)
         self.state = _State(base=base, end=runner.image_end, special=self.special, slow=self.callback)
         self.exception = None
+        self._lcd = None
         native_flash = getattr(self.library, "uvpro_gate_flash", None)
         if native_flash is not None:
-            self.flash_callback = _FlashHook(self._invalid_flash)
+            self.flash_callback = _MemoryHook(self._invalid_flash)
             self.flash_guard = _FlashGuard(base=base, end=runner.image_end,
                 invalid_flash=self.flash_callback, flash_write=UC_MEM_WRITE)
         code = uc_hook_h()
@@ -55,12 +93,31 @@ class MCUQuietGate:
             runner._flash_hook = flash.value
         runner.mu.hook_del(runner._code_hook)
         runner._code_hook = code.value
+        if hasattr(self.library, "uvpro_gate_mmio"):
+            self._lcd = LCDGPIOBatch(self.library, UC_MEM_WRITE, runner.board.write_lcd_output,
+                lambda access, address, size, value: runner.mmio(
+                    runner.mu, access, address, size, value, None), self._abort)
+            peripheral = uc_hook_h()
+            status = uclib.uc_hook_add(runner.mu._uch, c.byref(peripheral),
+                UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, self.library.uvpro_gate_mmio,
+                c.byref(self._lcd.state), c.c_uint64(0x40000000), c.c_uint64(0x40023FFF))
+            if status:
+                raise UcError(status)
+            runner.mu.hook_del(runner._peripheral_hook)
+            runner._peripheral_hook = peripheral.value
+
+    def _abort(self, error):
+        # ctypes callbacks must stop and return before Python can rethrow.
+        self.exception = error
+        self.runner.mu.emu_stop()
 
     def watch(self, pc):
         if self.base <= pc < self.runner.image_end:
             self.special[pc - self.base] = 1
 
     def flush(self):
+        if self._lcd is not None:
+            self._lcd.flush()
         state, run = self.state, self.runner
         count = state.count
         state.count = state.credit = 0
@@ -79,18 +136,14 @@ class MCUQuietGate:
             run.code(run.mu, address, size, None)
             self._grant()
         except BaseException as error:
-            # ctypes callbacks must stop and return, then rethrow on the Python
-            # side of emu_start. In particular, never lose termination signals.
-            self.exception = error
-            run.mu.emu_stop()
+            self._abort(error)
 
     def _invalid_flash(self, _uc, access, address, size, value, _user):
         run = self.runner
         try:
             run.flash_access(run.mu, access, address, size, value, None)
         except BaseException as error:
-            self.exception = error
-            run.mu.emu_stop()
+            self._abort(error)
 
     def _grant(self):
         run = self.runner
