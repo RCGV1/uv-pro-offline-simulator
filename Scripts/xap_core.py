@@ -15,7 +15,8 @@ _ENTRY = Struct("@I5HI")
 _FRAME = Struct("@IHH")
 _CAPACITY = 64
 _FRAMES_OFFSET = _HEADER.size + _CAPACITY * _ENTRY.size
-_STATE_BYTES = _FRAMES_OFFSET + 1024 * _FRAME.size
+_HEAP_OFFSET = _FRAMES_OFFSET + 1024 * _FRAME.size
+_STATE_BYTES = _HEAP_OFFSET + 0x3000
 
 
 class _InitializedWords:
@@ -64,24 +65,37 @@ class _ExecutionTail:
                    "registers": dict(zip(_REGISTERS, registers))}
 
 
+class XAPUnavailable(RuntimeError):
+    """Raised before any guest state is shared with the native engine."""
+
+
+def _load_runner():
+    try:
+        if LIBRARY.stat().st_mtime_ns < Path(__file__).with_suffix(".rs").stat().st_mtime_ns:
+            raise XAPUnavailable("Stale Rust XAP engine. Rebuild with bash Scripts/build-xap.sh")
+        # Hold the GIL while Rust borrows the mutable guest state.
+        lib = c.PyDLL(str(LIBRARY))
+        lib.xap_state_size.restype = c.c_uint32
+        if lib.xap_state_size() != _STATE_BYTES:
+            raise XAPUnavailable("XAP ABI mismatch. Rebuild with bash Scripts/build-xap.sh")
+        run = lib.xap_run
+    except (OSError, AttributeError) as error:
+        raise XAPUnavailable("Build the Rust XAP engine with bash Scripts/build-xap.sh") from error
+    run.argtypes = [c.c_void_p, c.c_void_p, c.c_uint32, c.c_void_p, c.c_void_p, c.c_uint32]
+    run.restype = c.c_uint32
+    return run
+
+
 class RustXAP:
     def __init__(self, session):
         model = session.model
         if (model.words is not getattr(model, "_frozen_program", None)
                 or len(model.memory) != 65536):
             raise ValueError("Rust XAP requires a frozen assisted session")
-        if not LIBRARY.is_file():
-            raise RuntimeError("Build the requested Rust XAP engine with bash Scripts/build-xap.sh")
-        # Keep the GIL while Rust borrows the mutable guest state. Calls are
-        # bounded by the same scheduler budget as the Python reference.
-        lib = c.PyDLL(str(LIBRARY))
-        lib.xap_state_size.restype = c.c_uint32
-        if lib.xap_state_size() != _STATE_BYTES:
-            raise RuntimeError("XAP ABI mismatch. Rebuild with bash Scripts/build-xap.sh")
-        self._run = lib.xap_run
-        self._run.argtypes = [c.c_void_p, c.c_void_p, c.c_uint32, c.c_void_p, c.c_void_p, c.c_uint32]
-        self._run.restype = c.c_uint32
+        self._run = _load_runner()
         self.state = (c.c_uint32 * (_STATE_BYTES // 4))()
+        self._heap_owned = memoryview(self.state).cast("B")[_HEAP_OFFSET:]
+        self._heap_stamp = None
         self.tail = _ExecutionTail(self.state)
         for row in session.execution_tail:
             self.tail.record(row["word"], row["registers"], row["guestStep"])
@@ -97,6 +111,29 @@ class RustXAP:
         session.execution_tail = self.tail
         self.executed = 0
         self.depth = 0
+
+    def _sync_heap(self, model):
+        # Allocation serial increases on every allocation, including reuse.
+        # Frees decrease the block count. SDP exports are append-only and
+        # can quarantine an owner without changing the allocation itself.
+        heap = model.heap
+        sdp = getattr(model.native_controller, "sdp_startup", None)
+        # The panel ADC input observes the guest's ready-bit store through
+        # an instance write hook. Keep observed heap accesses on that bus.
+        observed = "write" in vars(model) or "read" in vars(model)
+        stamp = (heap, heap.allocation_serial, len(heap.blocks), observed, sdp,
+                 len(sdp.exports) if sdp is not None else 0)
+        if stamp == self._heap_stamp:
+            return
+        owned = self._heap_owned
+        owned[:] = bytes(len(owned))
+        if not observed:
+            excluded = sdp.quarantined_owners(model) if sdp is not None else ()
+            for pointer, count in heap.blocks.items():
+                if pointer not in excluded:
+                    start = pointer - 0x1000
+                    owned[start:start + count] = b"\x01" * count
+        self._heap_stamp = stamp
 
     def _sync_frames(self, model, unchanged, depth, operations):
         # Services inspect both lists and can pop a wrapper on assisted return.
@@ -114,6 +151,7 @@ class RustXAP:
     def run(self, model, limit):
         if model.words is not self.words:
             raise RuntimeError("Rust XAP guest program changed during execution")
+        self._sync_heap(model)
         r, f = model.reg, model.flags
         depth = len(model.frame_stack)
         if depth > self.depth:

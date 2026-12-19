@@ -216,12 +216,16 @@ class RadioMCURunner:
         # With no latched request, CPU masks cannot change the outcome.
         if not self.core.has_pending:
             return None
-        return self.core.next_pending(primask=self.mu.reg_read(self.r.UC_ARM_REG_PRIMASK),
-            basepri=self.mu.reg_read(self.r.UC_ARM_REG_BASEPRI),
-            faultmask=self.mu.reg_read(self.r.UC_ARM_REG_FAULTMASK),
+        primask, basepri, faultmask = self.exceptions.interrupt_masks()
+        return self.core.next_pending(primask=primask, basepri=basepri, faultmask=faultmask,
             active_exception=self.exceptions.active_exception)
 
     def code(self, mu, address, size, _):
+        # The native gate flushes before this hook and never grants more
+        # credit than the remaining instruction budget.
+        if self.count >= self.limit:
+            self.fail("instruction-budget")
+            return
         # Unicorn starts a timer thread on every emu_start with a timeout.
         # The MCU resumes very often around interrupts. Enforce the same wall
         # deadline in the existing instruction hook instead, independent of
@@ -329,10 +333,8 @@ class RadioMCURunner:
         return False
 
     def can_activate(self, exception):
-        return self.core.can_activate(exception,
-            primask=self.mu.reg_read(self.r.UC_ARM_REG_PRIMASK),
-            basepri=self.mu.reg_read(self.r.UC_ARM_REG_BASEPRI),
-            faultmask=self.mu.reg_read(self.r.UC_ARM_REG_FAULTMASK))
+        primask, basepri, faultmask = self.exceptions.interrupt_masks()
+        return self.core.can_activate(exception, primask=primask, basepri=basepri, faultmask=faultmask)
 
     def flash_access(self, mu, access, address, size, value, _):
         if access == self._write_access or not FLASH_BASE <= address <= self.image_end - size:
@@ -556,8 +558,10 @@ class RadioMCURunner:
                 if self.stop:
                     break
             try:
+                # A positive count installs a second per-instruction Unicorn
+                # hook. The stock gate already counts and stops at this limit.
                 self.mu.emu_start(self.mu.reg_read(self.r.UC_ARM_REG_PC) | 1, 0,
-                    count=self.limit - self.count)
+                    count=0 if self._quiet_gate is not None else self.limit - self.count)
                 if self._quiet_gate is not None and self._quiet_gate.exception is not None:
                     raise self._quiet_gate.exception
             except UcError as error:

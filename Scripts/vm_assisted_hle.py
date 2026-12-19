@@ -348,6 +348,25 @@ class AssistedMemoryVM(CompilerFrameVM):
 
     def assisted_return(self):
         # Explicit synthetic ABI return; never presented as a ROM instruction.
+        # After the diagnostic trace fills, lower the three-word logical
+        # wrapper directly. Keep the full expansion for faults and tracing.
+        top = self.reg["Y"] + 3
+        if (self.logical_stack_contract and len(self.frame_events) >= 128
+                and self.frame_events[-1]["word"] != 0
+                and self.stack_lower_bound <= top - 3 and top <= self.stack_upper_bound <= 0x900
+                and top <= self.rom_start and self.frame_stack and self.frame_stack[-1] == (top, 3)
+                and top - 1 in self.initialized_data and top - 2 in self.initialized_data):
+            # ADD Y,3 clears C/S/N/Z in this range. LD XH and BRA preserve them.
+            self.reg["Y"] = top
+            self.flags["C"] = self.flags["S"] = self.flags["N"] = self.flags["Z"] = False
+            self.reg["XH"] = self.memory[top - 1] & 255
+            self.pc = (self.reg["XH"] << 16) | self.memory[top - 2]
+            self.frame_stack.pop()
+            self.frame_entry_words.pop()
+            self.frames_lowered += 1
+            self.lowering_steps += 3
+            self.synthetic_returns += 1
+            return
         words, pc, steps = self.words, self.pc, self.steps
         try:
             self.words, self.pc = _ASSISTED_RETURN_WORDS, 0
@@ -780,7 +799,8 @@ class AssistedMemoryVM(CompilerFrameVM):
 
     def service(self):
         try:
-            result = self._service()
+            # Each successful path synchronizes before returning to the guest.
+            return self._service()
         except Exception:
             # Successful native instructions consume virtual time even when a
             # later native instruction reaches a terminal unsupported boundary.
@@ -789,8 +809,6 @@ class AssistedMemoryVM(CompilerFrameVM):
             except Exception as error:
                 self.native_clock_sync_error = str(error)
             raise
-        self.synchronize_native_clock()
-        return result
 
     def _validate_extension(self, selector, upgrade_sink, icon_map):
         # The enabled extensions depend on live controller and device state.
@@ -919,7 +937,8 @@ class AssistedMemoryVM(CompilerFrameVM):
         call = dict(self.pending_trap)
         pointer = self.reg["AL"]
         self.synchronize_native_clock()
-        if self.reference_board is not None:
+        if self.reference_board is not None and (
+                self.native_controller is None or self.native_controller.clock_random_input is None):
             self.reference_board.observe_time(self.messages.now_ms if self.messages is not None else 0)
         voice = self._native_voice_route.try_call() if (self._native_voice_route is not None
             and self.frame_entry_words[-2:-1] == [0x23469]) else None
@@ -934,6 +953,25 @@ class AssistedMemoryVM(CompilerFrameVM):
             raise UnsupportedInstruction("SourceSynchronise requires its observed stock voice call site")
         elif selector in self.QUEUE_APIS:
             self.queue_service(selector, call)
+        elif selector in (49, 50, 51, 53, 57):
+            if self.pio is None:
+                raise UnsupportedInstruction("PIO service requires an explicit virtual-board input fixture")
+            mask = (self.reg["AH"] << 16) | self.reg["AL"]
+            if selector == 50:
+                result = self.pio.get()
+            elif selector == 49:
+                result = self.pio.set_debounce(mask, self.read(self.reg["Y"] + 3), self.read(self.reg["Y"] + 4))
+            else:
+                bits = self.caller_u32()
+                if selector == 53:
+                    result = self.pio.set_direction(mask, bits)
+                elif selector == 51:
+                    result = self.pio.set_output(mask, bits)
+                else:
+                    result = self.pio.set_map(mask, bits)
+                call["bits"] = bits
+            call.update(mask=mask, returnedMask=result)
+            self.return_u32(result)
         elif selector == 114:
             words = self.stack_message_words(pointer)
             result = self.native_controller.send_rfcomm(pointer, words)
@@ -1621,21 +1659,6 @@ class AssistedMemoryVM(CompilerFrameVM):
                 call["returnedBootMode"] = self.boot_mode
             else:
                 call.update(debuggerAttached=False, policy="explicit offline runtime without a CSR debugger")
-        elif selector in (49, 50, 51, 53, 57):
-            if self.pio is None:
-                raise UnsupportedInstruction("PIO service requires an explicit virtual-board input fixture")
-            mask = (self.reg["AH"] << 16) | self.reg["AL"]
-            if selector == 50:
-                result = self.pio.get()
-            elif selector == 49:
-                result = self.pio.set_debounce(mask, self.read(self.reg["Y"] + 3), self.read(self.reg["Y"] + 4))
-            else:
-                bits = self.caller_u32()
-                operation = {51: self.pio.set_output, 53: self.pio.set_direction, 57: self.pio.set_map}[selector]
-                result = operation(mask, bits)
-                call["bits"] = bits
-            call.update(mask=mask, returnedMask=result)
-            self.return_u32(result)
         elif selector in (6, 7, 8):
             if selector == 6 or selector == 7 and not pointer or selector == 8 and pointer:
                 raise UnsupportedInstruction(f"guest {self.IMPLEMENTED[selector]} panic condition; native restart is not modeled")
@@ -1711,6 +1734,7 @@ class AssistedMemoryVM(CompilerFrameVM):
                 self.ps_overlay[key] = values
                 self.reg["AL"] = capacity
                 call.update(key=key, source=destination, writtenWords=capacity, volatileOnly=True)
+                self.synchronize_native_clock()
                 self.assisted_return()
                 self.hle_calls.append(call)
                 self.pending_trap = None

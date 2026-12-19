@@ -65,3 +65,29 @@ void uvpro_gate_mmio(void *uc, int access, uint64_t address, int size, int64_t v
     }
     batch->slow(uc, access, address, size, value, user);
 }
+
+/* Replay only the output registers admitted by uvpro_gate_mmio. Configuration
+ * changes and reads already drain the queue. The caller checks output modes.
+ * out[0..1] are the final port values; each subsequent word is one WR rising
+ * edge, with the data/command level in bit 8 and the bus byte in bits 0..7. */
+uint32_t uvpro_gate_lcd(const struct gpio_batch *batch, uint16_t a, uint16_t b,
+                        uint16_t out[258])
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < batch->count; ++i) {
+        uint32_t address = batch->writes[2 * i];
+        uint32_t value = batch->writes[2 * i + 1];
+        uint16_t *port = (address & 0x400) ? &b : &a;
+        uint16_t old = *port;
+        switch (address & 0x3ff) {
+            case 12: *port = (uint16_t)value; break;
+            case 16: *port = (uint16_t)((old & ~(value >> 16)) | value); break;
+            case 20: *port = (uint16_t)(old & ~value); break;
+        }
+        if (port == &b && !(old & 2) && (b & 2))
+            out[2 + n++] = (uint16_t)((a & 0xff) | ((b & 4) << 6));
+    }
+    out[0] = a;
+    out[1] = b;
+    return n;
+}

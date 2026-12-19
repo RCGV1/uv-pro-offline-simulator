@@ -111,7 +111,9 @@ PYTHONPATH=Scripts:Tests/AnalysisToolsTests .local/analysis-venv/bin/python \
 
 ### Optional Rust XAP engine
 
-Python remains the default. For a local macOS or Linux build, use a Rust compiler
+The panel defaults to `UVPRO_XAP=auto`. It uses the local Rust library when
+available and falls back to Python if the library is missing, older than the
+Rust source, or incompatible. For a macOS or Linux build, use a Rust compiler
 with edition 2021 support (Rust 1.65 or later). The library uses only the Rust
 standard library. Rebuild it after editing `Scripts/xap_core.rs`.
 
@@ -122,28 +124,38 @@ UVPRO_XAP=rust bash Scripts/run-browser.sh
 ```
 
 The Rust engine executes batches of instructions from the frozen guest program
-and shares word memory and initialization markers with Python. Python handles
-the assisted services, device windows, heap ownership checks and any instruction
-the Rust engine declines. Both engines use the same stock firmware and MCU.
-An explicit Rust request fails if the library is missing. Omit `UVPRO_XAP` or set
-it to `python` to use the reference engine.
+and shares word memory and initialization markers with Python. Python supplies
+a map of live heap allocations, excludes quarantined blocks and handles assisted
+services, device windows and any instruction the Rust engine declines. Both
+engines use the same stock firmware and MCU. Set `UVPRO_XAP=python` to force the
+reference engine or `UVPRO_XAP=rust` to require a current build. Engine selection
+happens before execution and never retries a failed firmware run.
 
 To compare two keypad cycles, use `--verify-stock` to check the running XAP
 program and constant data against the pinned VM image, hash the display MCU's
 live flash, and compare each returned PNG to the live LCD. The trace includes
 UART hashes in both directions, pixel writes, exception and cycle counts, and
 the number of assisted service returns. `--vm-state` adds registers, stack,
-recent instructions and memory hashes. Wall time and Rust instruction counts
-go to stderr so they do not affect the comparison.
+recent instructions and memory hashes. Add `--controller-state` to include the
+native controller's registers, a hash of its recorded instruction addresses,
+the display MCU's recent program counters and both processors' RAM hashes.
+Wall time and Rust instruction counts go to stderr so they do not affect the
+comparison.
 
 ```sh
 for engine in python rust; do
     UVPRO_XAP="$engine" PYTHONPATH=Scripts:Tests/AnalysisToolsTests \
         .local/analysis-venv/bin/python Tests/AnalysisToolsTests/benchmark_panel_controls.py \
-        --vm-state --verify-stock > ".local/panel-$engine.jsonl" || exit 1
+        --vm-state --controller-state --verify-stock > ".local/panel-$engine.jsonl" || exit 1
 done
 cmp .local/panel-python.jsonl .local/panel-rust.jsonl
 ```
+
+The native MCU helper batches GPIO writes and sends the panel one byte per
+rising write strobe. Reads and pin configuration changes drain pending writes.
+Older builds of the helper replay the same writes individually. Run setup
+again with your local stock image after updating `Scripts/mcu_quiet_gate.c` to
+rebuild the helper.
 
 For a slower reference run, set `UVPRO_MCU_QUIET_GATE=0` on the Python
 command to disable native MCU bookkeeping and GPIO batching. The display

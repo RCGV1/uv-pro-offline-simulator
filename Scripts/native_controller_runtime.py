@@ -5,6 +5,7 @@ Only explicit input primitives enter; no completion or ready bits are invented.
 """
 from copy import deepcopy
 from functools import partial
+from operator import itemgetter
 
 from native_xap_execution import ConstantAlias, NativeExecutionError, NativeXAPModel
 from probe_native_dm import _DMSlice, _validated_contract, RETURN_FIXTURE
@@ -18,6 +19,10 @@ class NativePanicError(NativeExecutionError):
 
 class _ControllerCPU(_DMSlice):
     MAX_LIBRARY_EFFECTS = 1024
+    # Manual frame returns, baseband copy and ROM service sites do extra work
+    # outside the instruction decoder. Subclasses can add device observers.
+    _DEVICE_SITES = frozenset((0x1ae96, 0x52082, 0x19fdc, 0x1394b, 0x20c5a,
+                               0x407bc, 0x4091d, 0x100ff))
 
     def __init__(self, *args, rom_defaults_only=False, power_input=None, charger_input=None, psu_input=None,
                  uart_input=None, native_buffer_startup=False, mmu_input=None, mmu_page_input=None,
@@ -120,7 +125,50 @@ class _ControllerCPU(_DMSlice):
             from native_baseband_registers import NativeBasebandRegisters
             self.baseband_registers = NativeBasebandRegisters(baseband_input, self._code)
 
+    def _local_instruction(self):
+        """Classify instructions that cannot touch a controller device."""
+        pc = self.pc
+        if (self._fault is not None or self.steps >= self.max_steps
+                or type(pc) is not int or not 0 <= pc < 0xc00000
+                or pc in self._DEVICE_SITES
+                or self.vm_program_memory is not None and (
+                    self.vm_program_memory.active or self.vm_program_memory.is_program_pc(pc))):
+            return False
+        try:
+            item = self._decode_static(pc)
+        except ValueError:
+            # The checked step owns decode faults and their diagnostics.
+            return False
+        if item.mnemonic in ("nop", "rts", "brxl"):
+            return True
+        if item.mnemonic in ("enterl", "leavel"):
+            # GCC frame primitives touch only the two saved return words.
+            top = self.reg["Y"] if item.mnemonic == "enterl" else self.reg["Y"] - item.operand
+            return self.banked_registers is None and 0x8402 <= top <= 0x8c00
+        if item.flow in ("branch", "call", "conditional", "indirect-branch",
+                         "indirect-call", "indirect-conditional"):
+            if item.mode in (0, 2):
+                return True
+        elif (item.register in ("FLAGS", "UX", "UY", "XH")
+              or item.mnemonic not in ("ld", "st", "add", "addc", "sub", "subc", "nadd",
+                                       "cmp", "or", "and", "xor", "tst", "smult", "umult",
+                                       "sdiv", "udiv", "asl", "asr", "lsl", "lsr", "rol", "ror")):
+            return False
+        if item.mode == 0:
+            return True
+        address = self.address(item)
+        return 0x8400 <= address < 0x8c00 or 0xffe0 <= address <= 0xffe3
+
     def step(self):
+        # The base model still executes the original instruction and rolls
+        # back registers and RAM on error. Only device snapshots are omitted.
+        if self._local_instruction():
+            return super().step()
+        return self._step_with_devices()
+
+    def _step_with_devices(self):
+        # Subclasses wrap this method to checkpoint their own devices. Add
+        # instruction observers to _DEVICE_SITES even for ordinary RAM stores.
         original_pc = self.pc
         native_stack_lower_bound = getattr(self, "stack_lower_bound", None)
         native_stack_upper_bound = getattr(self, "stack_upper_bound", None)
@@ -342,6 +390,9 @@ class _ControllerCPU(_DMSlice):
                 self.stack_upper_bound = native_stack_upper_bound
 
     def _dynamic_code_word(self, address):
+        # The relocated callbacks and flash routines all run in bank 0xc0.
+        if self.pc >> 16 != 0xc0:
+            return None
         from native_code_rom import (BOOT_PATCH_START, BOOT_PATCH_END,
             PSU_CALLBACK_START, PSU_CALLBACK_END)
         psu_program, psu_ram = 0xc04bee, 0xcbee
@@ -530,6 +581,16 @@ class _ControllerCPU(_DMSlice):
         return super().write(physical, value)
 
     def read(self, address):
+        # Controller stack RAM and register aliases have no peripheral
+        # handlers. Keep the special banked Y read below on its original path.
+        if type(address) is int and (0x8400 <= address < 0x8c00 or 0xffe0 <= address <= 0xffe3):
+            return super().read(address)
+        # Between instructions the pool, allocator metadata and queue heads
+        # are ordinary SRAM. Keep the base memory checks on every read.
+        if (not self._executing and type(address) is int
+                and (0xabe0 <= address < 0xdd54 or 0xe17b <= address <= 0xe2d0
+                     or 0xe89a <= address <= 0xe8b4) and self._is_ram(address)):
+            return super().read(address)
         if (self._executing and self.pc == 0x1c7da and address == 0xffe4
                 and self.banked_registers is not None
                 and not self.banked_registers.user_mode
@@ -664,6 +725,8 @@ class _ControllerCPU(_DMSlice):
         return super().read(address)
 
     def write(self, address, value):
+        if type(address) is int and (0x8400 <= address < 0x8c00 or 0xffe0 <= address <= 0xffe3):
+            return super().write(address, value)
         if (self._executing and self.banked_registers is not None
                 and self.banked_registers.user_mode and address == 0xffff
                 and self.vm_program_memory is not None
@@ -916,6 +979,29 @@ class _ControllerCPU(_DMSlice):
         return result
 
 
+class _PoolCheck:
+    """Recheck a validated free list by reading all its links in one pass."""
+
+    def __init__(self, cpu, descriptor, base, free):
+        self.base = base
+        self.free = free
+        self.mask = cpu._ram_mask
+        self.addresses = (*range(descriptor, descriptor + 5), *free)
+        self.read = itemgetter(*self.addresses)
+        self.expected = self.read(cpu._ram)
+
+    def matches(self, cpu, base, size, count):
+        if (self.base != base or self.expected[:2] != (size, count)
+                or self.mask is not cpu._ram_mask
+                or not cpu._alias_words.keys().isdisjoint(self.addresses)):
+            return False
+        try:
+            return self.read(cpu._ram) == self.expected
+        except KeyError:
+            # Let the normal checked walk report the first missing word.
+            return False
+
+
 class NativeControllerRuntime:
     def __init__(self, code, data, *, block_copy_contract, rom_defaults_only=False, onchip_hci_client=False,
                  native_vm_messages=False, experimental_rfcomm_tasks=False, native_version_messages=False,
@@ -1122,6 +1208,7 @@ class NativeControllerRuntime:
             pools = ()
             for address in (0xe17b, 0xe17c, 0xe17d):
                 ram.pop(address)
+        self._pool_checks = {}
         self._pool_layout = pools
         self._pool_counts = (8,) * len(pools)
         self._pool_descriptor_base = None if native_buffer_startup else 0xa300
@@ -3109,9 +3196,13 @@ class NativeControllerRuntime:
             # Preflight reads the physical allocator SRAM. Keep the normal
             # memory bus for alternate layouts and running native instructions.
             # The base reader still checks declared, initialized memory.
-            if (descriptors == 0xabe0 and descriptor + 4 < base <= end <= 0xdd54
-                    and not cpu._executing
-                    and (cpu.vm_program_memory is None or not cpu.vm_program_memory.active)):
+            physical = (descriptors == 0xabe0 and descriptor + 4 < base <= end <= 0xdd54
+                        and not cpu._executing
+                        and (cpu.vm_program_memory is None or not cpu.vm_program_memory.active))
+            if physical:
+                check = self._pool_checks.get(descriptor)
+                if check is not None and pointer not in check.free and check.matches(cpu, base, size, count):
+                    return size
                 read = partial(NativeXAPModel.read, cpu)
             if (read(descriptor), read(descriptor + 1), read(descriptor + 2)) != (size, count, end - 1):
                 raise ValueError("native pool descriptor differs from its declared layout")
@@ -3123,6 +3214,11 @@ class NativeControllerRuntime:
                 free = read(free)
             if pointer in seen or read(descriptor + 4) != count - len(seen):
                 raise ValueError("native payload is not a consistent live pool allocation")
+            # Keep one plan per physical descriptor. Only ordinary SRAM can
+            # use a bulk read. An alias or a changed mapping forces a walk.
+            if (physical and cpu._alias_words.keys().isdisjoint(seen)
+                    and cpu._alias_words.keys().isdisjoint(range(descriptor, descriptor + 5))):
+                self._pool_checks[descriptor] = _PoolCheck(cpu, descriptor, base, seen)
             return size
         raise ValueError("native payload is outside the declared pool allocations")
 

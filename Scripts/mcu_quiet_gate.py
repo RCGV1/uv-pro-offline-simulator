@@ -28,11 +28,17 @@ class LCDGPIOBatch:
 
     _write = Struct("=II")
 
-    def __init__(self, library, write_access, write, fallback, on_error):
+    def __init__(self, library, write_access, write, fallback, on_error, *, board=None):
         library.uvpro_gate_gpio_size.restype = c.c_uint32
         if library.uvpro_gate_gpio_size() != c.sizeof(_GPIOState):
             raise ValueError("MCU GPIO filter has an incompatible ABI")
         self.write = write
+        self.board = board
+        self._decode = getattr(library, "uvpro_gate_lcd", None) if board is not None else None
+        if self._decode is not None:
+            self._decode.argtypes = [c.POINTER(_GPIOState), c.c_uint16, c.c_uint16, c.POINTER(c.c_uint16)]
+            self._decode.restype = c.c_uint32
+            self._output = (c.c_uint16 * 258)()
 
         @_MemoryHook
         def slow(_uc, access, address, size, value, _):
@@ -45,9 +51,31 @@ class LCDGPIOBatch:
         self.state = _GPIOState(write_access=write_access, slow=slow)
         self._words = memoryview(self.state.writes).cast("B")
 
+    def _replay_lcd(self, count):
+        board = self.board
+        # Keep individual observations until the diagnostic log is full.
+        if len(board.events) < 256 or board.panel is None:
+            return False
+        a, b = board.gpio[0x40010800], board.gpio[0x40010C00]
+        if not (board._gpio_outputs(b[0], 0x110) and board._gpio_outputs(a[0], 0x11111111)):
+            return False
+        output = self._output
+        n = self._decode(self.state, a[12], b[12], output)
+        self.state.count = 0
+        a[12], b[12] = output[0], output[1]
+        board.gpio_writes += count
+        write = board.panel.write
+        for sample in output[2:2 + n]:
+            write(sample >= 256, sample & 255)
+        board.panel_bytes += n
+        return True
+
     def flush(self):
         count = self.state.count
         if count:
+            # Small batches cost less to replay directly than to cross ctypes.
+            if count >= 16 and self._decode is not None and self._replay_lcd(count):
+                return
             self.state.count = 0
             write = self.write
             for address, value in self._write.iter_unpack(self._words[:count * self._write.size]):
@@ -96,7 +124,7 @@ class MCUQuietGate:
         if hasattr(self.library, "uvpro_gate_mmio"):
             self._lcd = LCDGPIOBatch(self.library, UC_MEM_WRITE, runner.board.write_lcd_output,
                 lambda access, address, size, value: runner.mmio(
-                    runner.mu, access, address, size, value, None), self._abort)
+                    runner.mu, access, address, size, value, None), self._abort, board=runner.board)
             peripheral = uc_hook_h()
             status = uclib.uc_hook_add(runner.mu._uch, c.byref(peripheral),
                 UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, self.library.uvpro_gate_mmio,

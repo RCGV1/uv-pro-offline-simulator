@@ -33,6 +33,21 @@ def memory_inputs():
 
 
 class NativeVMCPU(_ControllerCPU):
+    # These observers can read additional words or change ATT device state
+    # even if the decoded instruction itself only writes ordinary memory.
+    _ATT_DATABASE_STORES = frozenset((0x71ceb, 0x71cee, 0x71cf2, 0x6cc1c, 0x6cc20))
+    _EXTRA_RETURNS = {0x15966: (0x15949, 9), 0x2e8f3: (0x2e8a7, 22),
+                      0x1581a: (0x157ec, 8), 0x1a767: (0x1a74f, 4),
+                      0x2acfd: (0x2acc3, 8), 0x30a36: (0x309f2, 5), 0x57011: (0x56fd2, 7)}
+    _DEVICE_SITES = (_ControllerCPU._DEVICE_SITES | _ATT_DATABASE_STORES | INQUIRY_TRACE_PCS
+                     | frozenset(_EXTRA_RETURNS) | {
+                         0x100f7,  # memcpy
+                         0x19f6e, 0x1478e, 0x1486f,  # pool lifetimes
+                         0x57d25, 0x325fa, 0x1d996,  # LE indications
+                         0x6b32d, 0x6a8db, 0x34d5c, 0x6cc48, 0x68d1f, 0x50dcd,
+                         0x370b7, 0x4e295, 0x36d48, 0x36d4c,  # producer logs
+                     })
+
     def __init__(self, *args, clock_random_input=None, security_heap_contract=False,
                  att_startup_contract=False, adc_request_contract=False, pool_lifetime_contract=False,
                  baseband_startup_contract=False, le_connection_contract=False, **options):
@@ -161,7 +176,7 @@ class NativeVMCPU(_ControllerCPU):
                 "words": tuple(self.read(payload + n) for n in range(6))})
         if (self.baseband_startup_contract and self._executing
                 and self.att_database_view is not None
-                and self.pc in (0x71ceb, 0x71cee, 0x71cf2, 0x6cc1c, 0x6cc20)):
+                and self.pc in self._ATT_DATABASE_STORES):
             self.att_database_view.observe_write(self, address, value)
         if self.pool_lifetime_contract and self._executing and self.pc in (0x1478e, 0x1486f):
             payload = self.read(0xfff9) if self.pc == 0x1478e else value
@@ -409,7 +424,7 @@ class NativeVMCPU(_ControllerCPU):
             "originalFunctionBodyExecuted": False})
         self._stop = {"kind": "stepped", "execution": "native-library-contract", "entryWord": 0x100f7}
 
-    def step(self):
+    def _step_with_devices(self):
         original_pc = self.pc
         prior_indications = self.le_indications
         prior_pending = self.le_pending_store
@@ -436,7 +451,7 @@ class NativeVMCPU(_ControllerCPU):
         sdp_producer_count, sdp_retention_count = len(self.sdp_producers), len(self.sdp_retentions)
         try:
             if self._fault is not None or self.steps >= self.max_steps:
-                return super().step()
+                return super()._step_with_devices()
             if self.pc == 0x100f7:
                 return self._memcpy_contract()
             if self.baseband_startup_contract and self.pc == 0x4f46d:
@@ -476,31 +491,26 @@ class NativeVMCPU(_ControllerCPU):
                     "nativeStep": self.steps, "nativeAllocationStep": lifetime["allocatedStep"],
                     "words": tuple(self.read(payload + n)
                         for n in range(2 + len(QUERY_CONTRACTS[handler_command][1])))})
-            extra_returns = {0x15966: (0x15949, 9), 0x2e8f3: (0x2e8a7, 22),
-                0x1581a: (0x157ec, 8), 0x1a767: (0x1a74f, 4)}
-            if self.uart_registers is not None:
-                extra_returns[0x2acfd] = (0x2acc3, 8)
-            if self.adc_request_contract:
-                extra_returns[0x30a36] = (0x309f2, 5)
-            if self.le_connection_contract:
-                extra_returns[0x57011] = (0x56fd2, 7)
-            if self.pc in extra_returns:
+            if (self.pc in self._EXTRA_RETURNS
+                    and (self.pc != 0x2acfd or self.uart_registers is not None)
+                    and (self.pc != 0x30a36 or self.adc_request_contract)
+                    and (self.pc != 0x57011 or self.le_connection_contract)):
                 # Original tails restore one extra word pushed before ENTERL.
                 # All original instructions execute; only shadow-frame tracking
                 # needs to account for the separately pushed argument word.
-                entry, size = extra_returns[self.pc]
+                entry, size = self._EXTRA_RETURNS[self.pc]
                 if (not self.frame_entry_words or self.frame_entry_words[-1] != entry
                         or self.frame_stack[-1] != (self.read(0xffe4) - 1, size)
                         or len(self.manual_epilogues) >= 256):
                     raise ValueError("native VM varargs epilogue does not match its compiler frame")
                 return_word = self.pc
-                result = super().step()
+                result = super()._step_with_devices()
                 self.frame_stack.pop()
                 self.frame_entry_words.pop()
                 self.manual_epilogues.append({"entryWord": entry, "returnWord": return_word,
                     "originalTailExecuted": True, "extraArgumentWords": 1})
                 return result
-            return super().step()
+            return super()._step_with_devices()
         except ValueError as error:
             self.le_indications = prior_indications
             self.le_pending_store = prior_pending

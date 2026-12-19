@@ -14,6 +14,7 @@ modeled. Stack addresses are bounded by [ram_start, ram_end).
 """
 
 from contextlib import contextmanager
+import ctypes as c
 from dataclasses import dataclass
 import struct
 from typing import Callable
@@ -23,7 +24,8 @@ from unicorn import (
     UC_PROT_READ, UC_PROT_WRITE, UcError,
 )
 from unicorn.arm_const import (
-    UC_ARM_REG_CONTROL, UC_ARM_REG_FAULTMASK, UC_ARM_REG_IPSR,
+    UC_ARM_REG_BASEPRI, UC_ARM_REG_CONTROL, UC_ARM_REG_FAULTMASK,
+    UC_ARM_REG_IPSR, UC_ARM_REG_PRIMASK,
     UC_ARM_REG_LR, UC_ARM_REG_MSP, UC_ARM_REG_PC, UC_ARM_REG_PSP,
     UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
     UC_ARM_REG_R12, UC_ARM_REG_SP, UC_ARM_REG_XPSR,
@@ -42,8 +44,33 @@ _IPSR = 0x1FF
 _IT_ICI = (3 << 25) | (0x3F << 10)
 _FRAME_REGS = (
     UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
-    UC_ARM_REG_R12, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_XPSR,
+    UC_ARM_REG_R12, UC_ARM_REG_LR,
 )
+
+
+class _WordBatch:
+    """Reusable C API buffers for a fixed list of 32-bit ARM registers."""
+
+    def __init__(self, registers):
+        from unicorn.unicorn_py3.unicorn import uclib
+        self._library = uclib
+        self.count = len(registers)
+        self.ids = (c.c_int32 * self.count)(*registers)
+        self.words = (c.c_uint32 * self.count)()
+        self.pointers = (c.c_void_p * self.count)(
+            *(c.addressof(self.words) + i * c.sizeof(c.c_uint32) for i in range(self.count)))
+
+    def read(self, mu):
+        status = self._library.uc_reg_read_batch(mu._uch, self.ids, self.pointers, self.count)
+        if status:
+            raise UcError(status)
+        return self.words[:]
+
+    def write(self, mu, values):
+        self.words[:] = values
+        status = self._library.uc_reg_write_batch(mu._uch, self.ids, self.pointers, self.count)
+        if status:
+            raise UcError(status)
 
 
 @dataclass(frozen=True)
@@ -87,6 +114,7 @@ class CortexMExceptions:
             raise ExceptionModelError("max_depth must be a positive integer")
         self.mu = mu
         self._regions = None
+        self._batches = {}
         self.vector_base = vector_base
         self.valid_code = valid_code
         self.ram_start = ram_start
@@ -178,16 +206,39 @@ class CortexMExceptions:
             raise ExceptionModelError("exception frame extends outside RAM")
         self._mapped(sp, size, permissions, "exception frame")
 
+    def _batch(self, registers):
+        # Only the stock fixed-map runner uses the pinned Unicorn C binding.
+        # Keep the buffers across slices, always fetch live values.
+        batch = self._batches.get(registers)
+        if batch is None:
+            batch = self._batches[registers] = _WordBatch(registers)
+        return batch
+
+    def _read_words(self, registers):
+        if self._regions is None:
+            return [self.mu.reg_read(reg) for reg in registers]
+        return self._batch(registers).read(self.mu)
+
+    def _write_words(self, registers, values):
+        if self._regions is None:
+            for reg, value in zip(registers, values, strict=True):
+                self.mu.reg_write(reg, value)
+            return
+        self._batch(registers).write(self.mu, values)
+
+    def interrupt_masks(self):
+        return self._read_words((UC_ARM_REG_PRIMASK, UC_ARM_REG_BASEPRI, UC_ARM_REG_FAULTMASK))
+
     def _cpu(self):
         mu = self.mu
-        control = mu.reg_read(UC_ARM_REG_CONTROL)
-        xpsr = mu.reg_read(UC_ARM_REG_XPSR)
+        control, xpsr, ipsr = self._read_words((
+            UC_ARM_REG_CONTROL, UC_ARM_REG_XPSR, UC_ARM_REG_IPSR))
         if control & ~3:
             raise ExceptionModelError("unsupported CONTROL or floating-point context")
         if not xpsr & _T:
             raise ExceptionModelError("CPU is not in Thumb state")
         if ((xpsr & _IPSR) != self.active_exception or
-                mu.reg_read(UC_ARM_REG_IPSR) != self.active_exception):
+                ipsr != self.active_exception):
             raise ExceptionModelError("Unicorn IPSR does not match active exception nesting")
 
         # Unicorn's banked-register API applies MRS privilege checks. Inspect
@@ -198,8 +249,7 @@ class CortexMExceptions:
             if control & 1 and not self.active_exception:
                 context = mu.context_save()
                 mu.reg_write(UC_ARM_REG_XPSR, (xpsr & ~_IPSR) | 11)
-            msp = mu.reg_read(UC_ARM_REG_MSP)
-            psp = mu.reg_read(UC_ARM_REG_PSP)
+            msp, psp = self._read_words((UC_ARM_REG_MSP, UC_ARM_REG_PSP))
         finally:
             if context is not None:
                 mu.context_restore(context)
@@ -269,9 +319,8 @@ class CortexMExceptions:
         if not vector & 1:
             raise ExceptionModelError("exception vector must have its Thumb bit set")
         self._code(vector & ~1, "handler PC")
-        values = [mu.reg_read(reg) for reg in _FRAME_REGS]
-        values[6] = pc
-        values[7] = (xpsr & ~_ALIGN) | (_ALIGN if pad else 0)
+        values = self._read_words(_FRAME_REGS)
+        values.extend((pc, (xpsr & ~_ALIGN) | (_ALIGN if pad else 0)))
         exc_return = (0xFFFFFFF1 if self.active_exception else
                       0xFFFFFFFD if bank == UC_ARM_REG_PSP else 0xFFFFFFF9)
         handler_msp = frame_sp if bank == UC_ARM_REG_MSP else msp
@@ -279,14 +328,11 @@ class CortexMExceptions:
                              msp, handler_msp, exc_return)
 
         def apply():
-            mu.reg_write(UC_ARM_REG_XPSR, (xpsr & ~(_IPSR | _ALIGN | _IT_ICI)) | exception)
-            mu.reg_write(bank, frame_sp)
-            mu.reg_write(UC_ARM_REG_LR, exc_return)
-            mu.reg_write(UC_ARM_REG_PC, vector)
-            if (mu.reg_read(UC_ARM_REG_IPSR) != exception or
-                    mu.reg_read(UC_ARM_REG_SP) != handler_msp or
-                    mu.reg_read(bank) != frame_sp or
-                    mu.reg_read(UC_ARM_REG_PC) != vector & ~1):
+            self._write_words((UC_ARM_REG_XPSR, bank, UC_ARM_REG_LR, UC_ARM_REG_PC),
+                              ((xpsr & ~(_IPSR | _ALIGN | _IT_ICI)) | exception,
+                               frame_sp, exc_return, vector))
+            state = self._read_words((UC_ARM_REG_IPSR, UC_ARM_REG_SP, bank, UC_ARM_REG_PC))
+            if state != [exception, handler_msp, frame_sp, vector & ~1]:
                 raise ExceptionModelError("Unicorn handler entry state mismatch")
 
         self._transition(apply, (frame_sp, struct.pack("<8I", *values)))
@@ -342,17 +388,12 @@ class CortexMExceptions:
         target_control = control if handler_return else (control & ~2) | (2 if bank == UC_ARM_REG_PSP else 0)
 
         def apply():
-            for reg, value in zip(_FRAME_REGS[:6], values[:6]):
-                mu.reg_write(reg, value)
-            mu.reg_write(bank, restored_sp)
-            mu.reg_write(UC_ARM_REG_FAULTMASK, 0)
-            mu.reg_write(UC_ARM_REG_CONTROL, target_control)
-            mu.reg_write(UC_ARM_REG_XPSR, xpsr & ~_ALIGN)
-            mu.reg_write(UC_ARM_REG_PC, return_pc | 1)
-            if (mu.reg_read(UC_ARM_REG_IPSR) != active.interrupted or
-                    mu.reg_read(UC_ARM_REG_SP) != restored_sp or
-                    mu.reg_read(UC_ARM_REG_CONTROL) != target_control or
-                    mu.reg_read(UC_ARM_REG_PC) != return_pc):
+            self._write_words(
+                _FRAME_REGS + (bank, UC_ARM_REG_FAULTMASK, UC_ARM_REG_CONTROL,
+                               UC_ARM_REG_XPSR, UC_ARM_REG_PC),
+                values[:6] + (restored_sp, 0, target_control, xpsr & ~_ALIGN, return_pc | 1))
+            state = self._read_words((UC_ARM_REG_IPSR, UC_ARM_REG_SP, UC_ARM_REG_CONTROL, UC_ARM_REG_PC))
+            if state != [active.interrupted, restored_sp, target_control, return_pc]:
                 raise ExceptionModelError("Unicorn exception return state mismatch")
 
         self._transition(apply)

@@ -68,6 +68,32 @@ class AssistedMemoryTests(unittest.TestCase):
             machine.step()
         self.fail("fixture did not reach the real assisted hub")
 
+    def test_logical_return_matches_traced_expansion_and_faults(self):
+        for missing in (None, 1, 2):
+            results = []
+            for traced in (True, False):
+                vm = self.fixture(9)
+                vm.logical_stack_contract = True
+                vm.stack_lower_bound, vm.stack_upper_bound = 0, 0x500
+                vm.reg["Y"] = 0x500
+                self.reach_hub(vm)
+                vm.write(0x4ff, 0xabcd)
+                vm.write(0x4fe, 0xf123)
+                vm.flag_control = 0x50
+                vm.flags.update(dict.fromkeys(vm.flags, True))
+                if not traced:
+                    vm.frame_events = [{"word": n} for n in range(128)]
+                if missing:
+                    vm.initialized_data.remove(0x500 - missing)
+                    with self.assertRaises(UninitializedVMRead):
+                        vm.assisted_return()
+                else:
+                    vm.assisted_return()
+                    self.assertEqual(vm.pc, 0xcdf123)
+                results.append((vm.reg, vm.pc, vm.flags_word(), vm.frame_stack, vm.frame_entry_words,
+                                vm.steps, vm.frames_lowered, vm.lowering_steps, vm.synthetic_returns))
+            self.assertEqual(*results)
+
     def test_allocation_is_finite_uninitialized_memory_not_a_success_stub(self):
         machine = self.fixture(9)
         machine.reg["AL"] = 14
@@ -471,6 +497,22 @@ class AssistedMemoryTests(unittest.TestCase):
         self.invoke(machine, 57, 0, 0x8000, (0, 0))
         self.assertEqual((machine.reg["AH"], machine.reg["AL"]), (0x8000, 0))
         self.assertEqual(machine.pio.mapped, 0x015fa000)
+
+    def test_pio_dispatch_keeps_direction_output_and_input_distinct(self):
+        from vm_pio import CSR8670BGAInputs
+        machine = self.fixture(53)
+        machine.pio = CSR8670BGAInputs()
+        self.invoke(machine, 53, 3, 0, (0, 1))
+        self.invoke(machine, 51, 3, 0, (0, 2))
+        self.invoke(machine, 50, 0, 0)
+        self.assertEqual((machine.pio.direction, machine.pio.output), (1, 2))
+        self.assertEqual(machine.reg["AL"] & 3, 2)
+        self.invoke(machine, 51, 3, 0, (0, 1))
+        self.invoke(machine, 50, 0, 0)
+        self.assertEqual(machine.reg["AL"] & 3, 3)
+        self.assertEqual([call["selector"] for call in machine.hle_calls], [53, 51, 50, 51, 50])
+        self.assertEqual(machine.hle_calls[0]["bits"], 1)
+        self.assertEqual(machine.hle_calls[1]["bits"], 2)
 
     def test_virtual_profile_stops_at_unbound245_instead_of_guessing_newer_sdk(self):
         from pathlib import Path

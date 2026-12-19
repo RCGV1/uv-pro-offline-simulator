@@ -263,6 +263,41 @@ class NativeFilesystemCPUTests(StockFilesystemCase):
             entry=0x123400, fixture_provenance="synthetic filesystem window test; not hardware evidence",
             filesystem_input=self.make_input(), **options)
 
+    def test_local_steps_match_full_filesystem_and_message_rollback_path(self):
+        # Exercise the entire CPU hierarchy with the same arithmetic, stack
+        # access and divide fault on both sides. No device state should change.
+        words = (0x4214, 0x0027, 0x0013, 0x0130, 0x0094)
+        code = native_table("code", dict(enumerate(words, 0x123400)))
+
+        def make_cpu():
+            return FilesystemCPU(code, entry=0x123400, filesystem_input=self.make_input(),
+                fixture_provenance="synthetic instruction test; not hardware evidence",
+                registers={"Y": 0x8800}, ram_ranges=((0x8400, 0x8c00),))
+
+        local, checked = make_cpu(), make_cpu()
+        with patch.object(checked, "_local_instruction", return_value=False), \
+                patch.object(local, "_step_with_devices", side_effect=AssertionError):
+            for _ in range(4):
+                self.assertEqual(local.step(), checked.step())
+                self.assertEqual(local.snapshot(), checked.snapshot())
+            for cpu in (local, checked):
+                with self.assertRaisesRegex(ValueError, "division by zero"):
+                    cpu.step()
+            self.assertEqual(local.snapshot(), checked.snapshot())
+            self.assertEqual(local.instruction_words, checked.instruction_words)
+
+    def test_observed_sites_require_device_handling_even_with_local_operands(self):
+        sites = (0x100f7, 0x1478e, 0x1486f, 0x60bca, 0x71ceb, 0x4f46d,
+                 0x15966, 0x2acfd, 0x30a36, 0x57011, 0x1afef, 0x22ebd)
+        code = native_table("code", dict.fromkeys(sites, 0x0027))
+        cpu = FilesystemCPU(code, entry=sites[0], filesystem_input=self.make_input(),
+            fixture_provenance="synthetic instruction test; not hardware evidence",
+            registers={"Y": 0x8800}, ram_ranges=((0x8400, 0x8c00),))
+        for pc in sites:
+            with self.subTest(pc=hex(pc)):
+                cpu.pc = pc
+                self.assertFalse(cpu._local_instruction())
+
     def test_requires_exact_input_class(self):
         class DerivedInput(NativeFilesystemInput):
             pass
@@ -309,7 +344,7 @@ class NativeFilesystemCPUTests(StockFilesystemCase):
             finally:
                 cpu._executing = False
 
-        with patch.object(LinkPolicyCPU, "step", side_effect=failing_instruction):
+        with patch.object(LinkPolicyCPU, "_step_with_devices", side_effect=failing_instruction):
             with self.assertRaisesRegex(NativeExecutionError, "unbacked-sqif-word"):
                 cpu.step()
         self.assertEqual((cpu.flash_bank, cpu.flash_reads, cpu.flash_bank_writes), before)

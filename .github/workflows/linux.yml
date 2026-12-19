@@ -36,7 +36,7 @@ jobs:
           export PYTHONPATH=Scripts:Tests/AnalysisToolsTests
           for engine in python rust; do
             UVPRO_XAP="$engine" .local/analysis-venv/bin/python \
-              Tests/AnalysisToolsTests/benchmark_panel_controls.py --cycles 1 --vm-state --verify-stock \
+              Tests/AnalysisToolsTests/benchmark_panel_controls.py --cycles 1 --vm-state --controller-state --verify-stock \
               > ".local/panel-$engine.jsonl"
           done
           cmp .local/panel-python.jsonl .local/panel-rust.jsonl

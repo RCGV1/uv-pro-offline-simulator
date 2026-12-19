@@ -1,10 +1,37 @@
 """Differential checks for the optional assisted XAP backend, without firmware."""
+from pathlib import Path
 from random import Random
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from benchmark_panel_controls import vm_checkpoint
+from native_sdp_startup import NativeSDPStartup
+from stock_panel_session import _configure_xap
 from vm_assisted_hle import AssistedMemoryVM, HLESession
-from xap_core import LIBRARY
+from xap_core import LIBRARY, XAPUnavailable
+
+
+class EngineSelectionTests(unittest.TestCase):
+    def test_auto_falls_back_before_guest_start_only(self):
+        vm = AssistedMemoryVM([0], (), AssistedMemoryVM.IMPLEMENTED)
+        vm.freeze_program_for_execution()
+        session = HLESession(vm, {})
+        with TemporaryDirectory() as directory, patch("xap_core.LIBRARY", Path(directory) / "missing"):
+            _configure_xap(session, "auto")
+            self.assertIsNone(session._xap)
+            with self.assertRaises(XAPUnavailable):
+                _configure_xap(session, "rust")
+        with patch.object(session, "enable_rust_xap", side_effect=RuntimeError("unexpected")) as enable:
+            _configure_xap(session, "python")
+            enable.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "unexpected"):
+                _configure_xap(session, "auto")
+        with self.assertRaisesRegex(ValueError, "UVPRO_XAP"):
+            _configure_xap(session, "unknown")
+        self.assertEqual(session.attempts, 0)
+        self.assertEqual(session.advance_boundary(1)["reason"], "instruction-budget")
 
 
 @unittest.skipUnless(LIBRARY.exists(), "run bash Scripts/build-xap.sh to test Rust XAP")
@@ -33,6 +60,11 @@ class RustXAPTests(unittest.TestCase):
         self.assertEqual(self.native.model.frame_events, self.reference.model.frame_events)
         self.assertEqual(self.native.model.hle_calls, self.reference.model.hle_calls)
         return expected["reason"]
+
+    def test_auto_selects_built_library(self):
+        self.machines([0])
+        _configure_xap(self.reference, "auto")
+        self.assertIsNotNone(self.reference._xap)
 
     def test_prefixes_aliases_arithmetic_and_ring_wrap(self):
         # Load ROM, store AL to XH alias, exercise shift, multiply and carry,
@@ -108,7 +140,52 @@ class RustXAPTests(unittest.TestCase):
         self.machines([0x4214, 0x1000, 0x0025, 0x1000, 0x0011, 0x0130], setup=setup)
         self.compare(4)
         self.assertEqual(self.native.model.reg["AH"], 0x43)
+        self.assertEqual(self.native._xap.executed, 4)
+
+    def test_heap_frees_reuse_and_quarantine_interrupt_native_access(self):
+        for event in ("free", "reuse", "quarantine"):
+            for op in (0x0115, 0x0125):
+                with self.subTest(event=event, op=op):
+                    def setup(vm):
+                        vm.native_controller = SimpleNamespace(vm_messages=None, sdp_startup=NativeSDPStartup(None))
+                        vm.heap.allocate(2)
+                    self.machines([0x4214, 0x1000, 0x0125, 0x1000, op], setup=setup)
+                    self.compare(2)
+                    self.assertEqual(self.native._xap.executed, 2)
+                    for session in (self.reference, self.native):
+                        vm = session.model
+                        if event == "quarantine":
+                            vm.native_controller.sdp_startup.exports.append({
+                                "guestPointer": 0x1000, "guestGeneration": vm.heap.generations[0x1000],
+                                "sourceReleased": False, "wordCount": 2})
+                        else:
+                            vm.heap.release(0x1000)
+                            if event == "reuse":
+                                self.assertEqual(vm.heap.allocate(1), 0x1000)
+                    self.assertEqual(self.compare(1), "unsupported-runtime-boundary")
+                    self.assertEqual(self.native._xap.executed, 2)
+
+    def test_installing_heap_observer_between_slices_sees_live_store(self):
+        self.machines([0x4214, 0x1000, 0x0025, 0x1000, 0x0015],
+                      setup=lambda vm: vm.heap.allocate(1))
+        self.compare(1)
+        vm = self.native.model
+        with patch.object(vm, "write", wraps=vm.write) as write:
+            self.compare(1)
+            write.assert_called_once_with(0x1000, 0x42)
+        self.compare(1)
         self.assertEqual(self.native._xap.executed, 2)
+
+    def test_uninitialized_heap_read_stops_before_load(self):
+        self.machines([0x1000, 0x0015], setup=lambda vm: vm.heap.allocate(1))
+        self.assertEqual(self.compare(1), "unsupported-runtime-boundary")
+        self.assertEqual(self.native._xap.executed, 0)
+
+    def test_scratch_words_wrap_to_globals_and_stay_initialized(self):
+        self.machines([0x4214, 0xf825, 0xff25, 0xf811, 0xff15, 0x0025])
+        self.compare(6)
+        self.assertEqual(self.native._xap.executed, 6)
+        self.assertEqual(self.native.model.read(0xffff), 0x42)
 
     def test_dispatch_predicate_even_on_final_budget_step(self):
         self.machines([0x0400, 0xd900, 0xf2e0] + [0] * 0x3d8f4)

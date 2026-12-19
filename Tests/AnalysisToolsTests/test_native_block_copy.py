@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from inspect_native_stack import NativeTable
 from native_copy_contract import CompilerBlockCopyContract
+from native_controller_runtime import NativeControllerRuntime, _ControllerCPU
 from native_xap_execution import ConstantAlias, NativeExecutionError, NativeXAPModel
 from vm_isa_model import UnsupportedInstruction
 
@@ -46,6 +47,96 @@ def state(cpu):
 
 
 class NativeInstructionSnapshotTests(unittest.TestCase):
+    def test_local_steps_match_checked_execution_including_frames_and_faults(self):
+        # Immediate arithmetic, stack store/load, call, frame and return, then
+        # a divide by zero. Keep the unoptimized device path as the oracle.
+        words = (0x4214, 0x0027, 0x0013, 0x0130, 0x029c, 0x03e0, 0xfd0b, 0xfd0f, 0x0094)
+        code = native_table("code", dict(enumerate(words, ENTRY)))
+        def make_cpu():
+            cpu = _ControllerCPU(code, entry=ENTRY, fixture_provenance=PROVENANCE,
+                ram_ranges=((0x8400, 0x8c00),), registers={"Y": 0x8800},
+                compiler_frame_contract=True)
+            cpu.stack_lower_bound, cpu.stack_upper_bound = 0x8400, 0x8c00
+            return cpu
+        checked, local = make_cpu(), make_cpu()
+        with patch.object(checked, "_local_instruction", return_value=False):
+            for _ in range(8):
+                self.assertTrue(local._local_instruction())
+                self.assertEqual(local.step(), checked.step())
+                self.assertEqual(state(local), state(checked))
+                self.assertEqual(local.frame_stack, checked.frame_stack)
+                self.assertEqual(local.instruction_words, checked.instruction_words)
+            self.assertEqual(local.read(0x8800), 0x42)
+            for cpu in (checked, local):
+                with self.assertRaisesRegex(UnsupportedInstruction, "division by zero"):
+                    cpu.step()
+                self.assertEqual(cpu.pc, ENTRY + 8)
+                self.assertEqual(cpu.steps, 8)
+            self.assertEqual(local.snapshot(), checked.snapshot())
+
+    def test_device_stack_boundary_and_special_registers_use_checked_step(self):
+        for word, y in ((0x0013, 0x83ff), (0x0027, 0x8c00), (0x0013, 0xf810),
+                        (0x0005, 0x8800), (0x000e, 0x8800), (0xfd09, 0x8800)):
+            with self.subTest(word=word, y=y):
+                cpu = _ControllerCPU(native_table("code", {ENTRY: word}), entry=ENTRY,
+                    fixture_provenance=PROVENANCE, registers={"Y": y})
+                self.assertFalse(cpu._local_instruction())
+
+    def test_idle_controller_sram_still_checks_bounds_and_reads_live_words(self):
+        addresses = (0xabe0, 0xe17b, 0xe89a)
+        cpu = _ControllerCPU(native_table("code", {ENTRY: 0}), entry=ENTRY,
+                             fixture_provenance=PROVENANCE,
+                             ram_ranges=tuple((a, a + 2) for a in addresses))
+        for address in addresses:
+            with self.assertRaisesRegex(NativeExecutionError, "uninitialized-data"):
+                cpu.read(address)
+            with self.assertRaisesRegex(NativeExecutionError, "undeclared-data"):
+                cpu.read(address + 2)
+            for value in (0x1234, 0xbeef):
+                cpu.write(address, value)
+                self.assertEqual(cpu.read(address), value)
+                cpu._executing = True
+                try:
+                    self.assertEqual(cpu.read(address), value)
+                finally:
+                    cpu._executing = False
+
+    def test_repeated_pool_preflight_rechecks_interior_links_and_ownership(self):
+        descriptor, base = 0xabe0, 0xabe8
+        words = (4, 4, base + 15, base + 4, 1)
+        ram = {0xe17b: 1, 0xe17c: base, 0xe17d: descriptor,
+               base + 4: base + 8, base + 8: base + 12, base + 12: 0}
+        ram.update({descriptor + n: word for n, word in enumerate(words)})
+        runtime = object.__new__(NativeControllerRuntime)
+        runtime.cpu = _ControllerCPU(native_table("code", {ENTRY: 0}), entry=ENTRY,
+            fixture_provenance=PROVENANCE, ram=ram,
+            ram_ranges=((0xe17b, 0xe17e), (descriptor, base + 16)))
+        runtime._pool_base, runtime._pool_descriptor_base = base, descriptor
+        runtime._pool_layout, runtime._pool_counts = ((4, base),), (4,)
+        runtime._pool_checks = {}
+        check = runtime.live_pool_allocation_words
+        self.assertEqual(check(base), 4)
+        self.assertEqual(check(base), 4)
+        with self.assertRaisesRegex(ValueError, "consistent live"):
+            check(base + 8)
+        for address, value, reason in ((base + 8, base + 4, "malformed"),
+                                       (descriptor + 4, 0, "consistent live"),
+                                       (descriptor + 2, base + 14, "descriptor differs")):
+            runtime.cpu.write(address, value)
+            with self.assertRaisesRegex(ValueError, reason):
+                check(base)
+            runtime.cpu.write(address, ram[address])
+            self.assertEqual(check(base), 4)
+        # A different valid chain of the same length changes which word is live.
+        runtime.cpu.write(base + 4, base)
+        runtime.cpu.write(base, base + 12)
+        self.assertEqual(check(base + 8), 4)
+        with self.assertRaisesRegex(ValueError, "consistent live"):
+            check(base)
+        del runtime.cpu._ram[base + 12]
+        with self.assertRaisesRegex(NativeExecutionError, "uninitialized-data"):
+            check(base + 8)
+
     def test_snapshot_retains_last_successful_instruction_after_fault(self):
         cpu = model((0,))  # NOP followed by unmapped code
         self.assertIsNone(cpu.snapshot()["lastInstruction"])

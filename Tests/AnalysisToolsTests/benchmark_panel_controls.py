@@ -8,7 +8,7 @@ import os
 import sys
 from time import monotonic
 
-from emulate_native_boot import FLASH_BASE, IMAGE_BYTES, IMAGE_SHA256
+from emulate_native_boot import FLASH_BASE, IMAGE_BYTES, IMAGE_SHA256, RAM_BASE, RAM_BYTES
 from stock_panel_session import IMAGE, StockPanelSession
 from xap2_trace import VM_HASH, load_vm
 
@@ -55,11 +55,32 @@ def vm_checkpoint(session):
     }
 
 
+def controller_checkpoint(live):
+    """Compare the native controller and the display MCU beyond visible output."""
+    cpu, mcu = live.native.cpu, live.mcu
+    pcs = array("I", cpu.instruction_words)
+    if sys.byteorder != "little":
+        pcs.byteswap()
+    # Include addresses because the controller's RAM is sparse.
+    ram = json.dumps(sorted(cpu.memory.items()), separators=(",", ":")).encode()
+    return {
+        "nativePC": cpu.pc, "nativeSteps": cpu.steps,
+        "nativePCs": sha256(pcs).hexdigest(), "nativeRam": sha256(ram).hexdigest(),
+        "registers": cpu.reg, "flags": cpu.flags, "flagControl": cpu.flag_control,
+        "unknownRegisters": sorted(cpu._unknown_registers), "unknownFlags": sorted(cpu._unknown_flags),
+        "frames": cpu.frame_stack, "entries": cpu.frame_entry_words,
+        "mcuPC": mcu.mu.reg_read(mcu.r.UC_ARM_REG_PC), "mcuRecent": list(mcu.recent),
+        "mcuRam": sha256(mcu.mu.mem_read(RAM_BASE, RAM_BYTES)).hexdigest(),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cycles", type=int, choices=range(1, 5), default=2)
     parser.add_argument("--vm-state", action="store_true",
                         help="Include registers, frame state, instruction tail and guest memory hashes")
+    parser.add_argument("--controller-state", action="store_true",
+                        help="Include native controller execution history hash, registers and both RAM hashes")
     parser.add_argument("--verify-stock", action="store_true",
                         help="Verify the running VM, MCU flash and LCD, and record UART and execution counters")
     args = parser.parse_args()
@@ -83,6 +104,8 @@ def main():
                     print(f"Rust guest instructions so far: {guest._xap.executed:,}", file=sys.stderr)
             if args.verify_stock:
                 trace.append(stock_checkpoint(session._live, png))
+            if args.controller_state:
+                trace.append(controller_checkpoint(session._live))
             print(json.dumps(trace, sort_keys=True), flush=True)
             print(f"{key:>4}  {elapsed:6.2f} s  {state['phase']}", file=sys.stderr, flush=True)
 

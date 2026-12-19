@@ -458,18 +458,25 @@ class NativeXAPModel(VMModel):
                 item = self._decode_static(self.pc)
             if item.unsigned and item.mnemonic not in ("umult", "udiv", "lsl", "lsr"):
                 raise UnsupportedInstruction("unverified unsigned modifier on native instruction")
-            self._check_defined_inputs(item)
+            # BC/BC2 can leave inputs undefined. Most instructions execute
+            # with a fully defined register file and need no dependency sets.
+            if self._unknown_registers or self._unknown_flags:
+                self._check_defined_inputs(item)
             self._executing = True
             if item.mnemonic == "bc2" and self._block_copy_contract is not None:
                 self._compiler_block_copy(item)
             elif item.mnemonic == "bc" and self._documented_block_copy:
                 self._documented_copy(item)
             elif self._compiler_frame_contract and item.mnemonic in ("enter", "enterl", "leave", "leavel"):
-                CompilerFrameVM.step(self)
-                self._mark_defined_outputs(item)
+                # This exact instruction has already been decoded against the
+                # current code map. Keep the checked GCC frame expansion.
+                CompilerFrameVM._execute_frame(self, item)
+                if self._unknown_registers or self._unknown_flags:
+                    self._mark_defined_outputs(item)
             else:
                 self._execute_decoded(item)
-                self._mark_defined_outputs(item)
+                if self._unknown_registers or self._unknown_flags:
+                    self._mark_defined_outputs(item)
             self.pc &= PROGRAM_WORDS - 1
         except ValueError as error:
             for address, previous in self._write_undo.items():

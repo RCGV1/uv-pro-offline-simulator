@@ -1,5 +1,5 @@
 //! Bounded instruction batches for the frozen assisted VM. Python executes
-//! services, devices, heap accesses and all exceptional instructions.
+//! services, devices, heap ownership changes and exceptional instructions.
 //! See xap2_trace.decode and VMModel._execute_decoded for the reference ISA.
 
 const AH: usize = 0;
@@ -43,6 +43,7 @@ pub struct State {
     frame_ops: u32,
     tail: [Entry; 64],
     frames: [Frame; 1024],
+    heap_owned: [u8; 0x3000],
 }
 
 struct Memory<'a> {
@@ -50,13 +51,18 @@ struct Memory<'a> {
     initialized: &'a mut [u8; 65536],
 }
 
-// Only ranges that bypass all service ownership and device checks in
-// AssistedMemoryVM. Architectural aliases are outside those device windows.
-fn ordinary(address: u16) -> bool {
-    address < 0x900 || (0x4000..0xd400).contains(&address)
-}
-
 impl State {
+    // Only the assisted guest has scratch words above the device windows.
+    // Python refreshes heap ownership between batches. An uninitialized
+    // read still returns to Python for its heap backing or fault handling.
+    fn ordinary(&self, address: u16) -> bool {
+        match address {
+            0..=0x8ff | 0x4000..=0xd3ff | 0xfff8..=0xffff => true,
+            0x1000..=0x3fff => self.heap_owned[address as usize - 0x1000] != 0,
+            _ => false,
+        }
+    }
+
     // CompilerFrameVM's three-primitive expansion on the small logical stack.
     // Leave tracing, nonlogical stacks and fault details to the Python model.
     fn frame(&mut self, mem: &mut Memory, arg: u32, enter: bool, next: u32) -> Option<u32> {
@@ -110,7 +116,7 @@ impl State {
             return Some(self.reg[(address - 0xffe0) as usize]);
         }
         let i = address as usize;
-        if ordinary(address) && (mem.initialized[i] != 0 || self.rom(address)) {
+        if self.ordinary(address) && (mem.initialized[i] != 0 || self.rom(address)) {
             Some(mem.words[i])
         } else {
             None
@@ -124,7 +130,7 @@ impl State {
         if (0xffe0..=0xffe4).contains(&address) {
             let r = (address - 0xffe0) as usize;
             self.reg[r] = if r == XH { value & 255 } else { value };
-        } else if ordinary(address) {
+        } else if self.ordinary(address) {
             mem.words[address as usize] = value;
         } else {
             return None;

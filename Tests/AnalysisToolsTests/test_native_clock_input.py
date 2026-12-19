@@ -456,12 +456,17 @@ class PinnedNativeClockInputTests(unittest.TestCase):
         cpu = runtime.cpu
         cpu.pc = 0x2e882
         before = (cpu.pc, cpu.steps, dict(cpu.reg), dict(cpu.memory))
-        mark_outputs = cpu._mark_defined_outputs
+        # Defined-register tracking can be skipped when every input is known.
+        # Inject after the decoded load has changed both the cursor and CPU.
+        execute = cpu._execute_decoded
+
         def fail_after_sample(item):
-            mark_outputs(item)
+            execute(item)
             self.assertEqual(runtime.clock_random_input.cursor, 1)
+            self.assertEqual(cpu.steps, before[1] + 1)
             raise ValueError("injected post-sample fault")
-        with patch.object(cpu, "_mark_defined_outputs", side_effect=fail_after_sample):
+
+        with patch.object(cpu, "_execute_decoded", side_effect=fail_after_sample):
             with self.assertRaisesRegex(ValueError, "injected post-sample fault"):
                 cpu.step()
         self.assertEqual(runtime.clock_random_input.cursor, 0)

@@ -21,10 +21,10 @@ class LinkPolicyCPU(ExperimentalRFCOMMCPU):
                 "nativeStep": self.steps, "primitiveType": value})
         return result
 
-    def step(self):
+    def _step_with_devices(self):
         count = len(self.link_policy_producers)
         try:
-            return super().step()
+            return super()._step_with_devices()
         except ValueError:
             del self.link_policy_producers[count:]
             raise

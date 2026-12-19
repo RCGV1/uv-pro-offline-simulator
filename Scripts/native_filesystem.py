@@ -86,6 +86,9 @@ class NativeFilesystemInput:
 
 
 class FilesystemCPU(LinkPolicyCPU):
+    _FILESYSTEM_RETURNS = {0x1afef: 0x1af43, 0x22ebd: 0x22e45}
+    _DEVICE_SITES = LinkPolicyCPU._DEVICE_SITES | frozenset(_FILESYSTEM_RETURNS)
+
     def __init__(self, *args, filesystem_input, **options):
         if type(filesystem_input) is not NativeFilesystemInput:
             raise ValueError("filesystem CPU requires validated read-only backing")
@@ -164,7 +167,7 @@ class FilesystemCPU(LinkPolicyCPU):
             return result
         return super().write(address, value)
 
-    def step(self):
+    def _step_with_devices(self):
         original_pc = self.pc
         bank, reads, writes, code_reads = (self.flash_bank, len(self.flash_reads),
             len(self.flash_bank_writes), len(self.code_rom_reads))
@@ -173,20 +176,20 @@ class FilesystemCPU(LinkPolicyCPU):
         boot_fstab_checkpoint = (None if self.boot_fstab_input is None
             else self.boot_fstab_input.checkpoint())
         try:
-            if self.pc in (0x1afef, 0x22ebd):
-                entry = 0x1af43 if self.pc == 0x1afef else 0x22e45
+            if self.pc in self._FILESYSTEM_RETURNS:
+                entry = self._FILESYSTEM_RETURNS[self.pc]
                 if (not self.frame_entry_words or self.frame_entry_words[-1] != entry
                         or self.frame_stack[-1] != (self.read(0xffe4) - 1, 9)
                         or len(self.manual_epilogues) >= 256):
                     raise ValueError("native filesystem extra-argument return does not match its compiler frame")
                 return_word = self.pc
-                result = super().step()
+                result = super()._step_with_devices()
                 self.frame_stack.pop()
                 self.frame_entry_words.pop()
                 self.manual_epilogues.append({"entryWord": entry, "returnWord": return_word,
                     "originalTailExecuted": True, "extraArgumentWords": 1})
                 return result
-            return super().step()
+            return super()._step_with_devices()
         except ValueError as error:
             self.flash_bank = bank
             del self.flash_reads[reads:]
